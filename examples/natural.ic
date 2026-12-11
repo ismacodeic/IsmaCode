@@ -1,0 +1,15 @@
+# ejemplo con sintaxis natural y pruebas
+
+constante nota_maxima es 100
+Me llamo Ismael
+nota es 95
+
+Si nota está entre 90 y 100:
+  Dime "Hola {mi nombre}, Has sacado {nota} sobre {nota_maxima}"
+De lo contrario:
+  Dime "Toca practicar un poco más"
+Fin
+
+Prueba "la nota supera el aprobado":
+  Verifica que nota es mayor o igual que 50
+Fin

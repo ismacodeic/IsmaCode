@@ -1,0 +1,22 @@
+{
+  "name": "ismacode",
+  "version": "1.0.0",
+  "description": "Lenguaje de programacion en español que corre en Node.js",
+  "type": "module",
+  "bin": {
+    "isma": "./dist/src/cli.js"
+  },
+  "scripts": {
+    "build:isma": "tsc -p tsconfig.isma.json",
+    "test": "pnpm build:isma && node --test dist/tests/*.test.js",
+    "dev": "pnpm build:isma && node dist/src/cli.js estudio",
+    "bench": "pnpm build:isma && node scripts/benchmark.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}

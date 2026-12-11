@@ -1,0 +1,18 @@
+# dependencias
+node_modules/
+.pnpm-store/
+
+# salida de compilacion
+dist/
+*.tsbuildinfo
+
+# paquetes locales y salida de compilados
+.isma/
+paquete-*/
+
+# logs y cosas del sistema
+*.log
+.DS_Store
+Thumbs.db
+.env
+.env.local

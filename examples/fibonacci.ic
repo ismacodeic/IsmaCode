@@ -1,0 +1,15 @@
+# prueba rapida de recursion (para testear el jit mas q nada)
+
+Para fib con n:
+  Si n es menor que 2:
+    Devuelve n
+  Fin
+  Guarda a como n menos 1
+  Guarda b como n menos 2
+  Guarda r1 como el resultado de fib con a
+  Guarda r2 como el resultado de fib con b
+  Devuelve r1 mas r2
+Fin
+
+Guarda res como el resultado de fib con 15
+Dime "fib(15) = {res}"

@@ -1,0 +1,7 @@
+# minijuego 2d de prueba para pc y termux
+
+Crea un juego llamado "Esquiva Estrellas" de 540 por 360 con fondo noche
+  Pon al jugador "Isma" en 270, 290 con forma nave, color cyan y velocidad 6
+  Pon 3 objetivos "Estrella" que caigan desde arriba
+  Controla al jugador con las flechas en 4 direcciones
+Fin

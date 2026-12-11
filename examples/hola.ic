@@ -1,0 +1,13 @@
+Dime hola
+Me llamo Ismael
+Tengo 20 años
+Guarda puntos como 10
+Suma 5 a puntos
+Dime "Me llamo {mi nombre} y tengo {puntos} puntos"
+Si mi edad es mayor o igual que 18:
+  Dime "soy adulto"
+De lo contrario:
+  Dime "todavia soy menor"
+Fin
+Guarda frutas como una lista con manzana, pera
+Añade platano a frutas
