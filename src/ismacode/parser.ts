@@ -5,7 +5,7 @@ import {
   parseWebHeader,
 } from './builders.js'
 import { findClosestMatch, IsmaError } from './errors.js'
-import { isForbiddenKey, normalizeMemoryName, normalizeText } from './text.js'
+import { explicitMemoryName, isCommentLine, normalizeMemoryName, normalizeText } from './text.js'
 import type {
   ArithmeticOperator,
   ComparisonOperator,
@@ -22,8 +22,7 @@ import type {
   WebElementSpec,
 } from './types.js'
 
-// parser principal de ismacode
-// aviso: este archivo es un monstruo de regex pero funciona, no tocar el orden de nada pq se lia parda
+// aquí viven las reglas del lenguaje; ojo al mover una regex, que el orden a veces importa.
 
 const PRINT_WORDS = [
   'muestra por pantalla',
@@ -44,13 +43,6 @@ const PRINT_WORDS = [
   'anuncia',
 ]
 
-const isCommentLine = (source: string) => {
-  let s = source.trim()
-  if (!s) return false
-  if (s.startsWith('#') || s.startsWith('//')) return true
-  const n = normalizeText(s)
-  return n.startsWith('nota:') || n.startsWith('comentario:')
-}
 
 function stripPolitePrefix(source: string): string {
   return source
@@ -62,20 +54,78 @@ function stripPolitePrefix(source: string): string {
     .trim()
 }
 
+// tapamos los literales sin cambiar posiciones, así buscamos separadores sin partir texto citado.
+function maskQuoted(source: string): string {
+  const chars = source.split('')
+  let closing = ''
+  let escaped = false
+  for (let i = 0; i < chars.length; i++) {
+    const ch = source[i]
+    if (closing) {
+      chars[i] = '\u0001'
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === closing) closing = ''
+    } else if (ch === '"' || ch === "'" || ch === '“') {
+      closing = ch === '“' ? '”' : ch
+      chars[i] = '\u0001'
+    }
+  }
+  return chars.join('')
+}
+
+function hasUnclosedQuote(source: string): boolean {
+  let closing = ''
+  let escaped = false
+  for (const ch of source) {
+    if (closing) {
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === closing) closing = ''
+    } else if (ch === '"' || ch === "'" || ch === '“') closing = ch === '“' ? '”' : ch
+  }
+  return Boolean(closing)
+}
+
 function isQuoted(value: string): boolean {
   const trimmed = value.trim()
-  return (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith('“') && trimmed.endsWith('”')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'")) ||
-    (trimmed.startsWith('"') && trimmed.endsWith('"'))
-  )
+  if (trimmed.length < 2 || !['"', "'", '“'].includes(trimmed[0])) return false
+  const closing = trimmed[0] === '“' ? '”' : trimmed[0]
+  let escaped = false
+  for (let i = 1; i < trimmed.length; i++) {
+    const ch = trimmed[i]
+    if (escaped) escaped = false
+    else if (ch === '\\') escaped = true
+    else if (ch === closing) return i === trimmed.length - 1
+  }
+  return false
+}
+
+function stripMatchingQuotes(value: string): string {
+  const trimmed = value.trim()
+  return isQuoted(trimmed) ? trimmed.slice(1, -1) : trimmed
+}
+function parseFilePath(value: string, line: number): string {
+  const trimmed = value.trim()
+  if (/^["'“”]/.test(trimmed) && !isQuoted(trimmed))
+    throw new IsmaError('La ruta del archivo tiene una comilla sin cerrar.', { line })
+  return stripMatchingQuotes(trimmed)
 }
 function parseLiteral(value: string): Extract<Expression, { kind: 'literal' }> {
   const trimmed = value.trim()
-  let quoted = isQuoted(trimmed)
-  const cleaned = trimmed.replace(/^(?:"|“|”|'|")|(?:"|“|”|'|")$/g, '')
-  if (quoted) return { kind: 'literal', value: cleaned }
+  const quoted = isQuoted(trimmed)
+  if (trimmed === '"' || trimmed === "'" || trimmed === '“' || trimmed === '”') {
+    throw new IsmaError('La cadena tiene una comilla sin cerrar.')
+  }
+  const cleaned = quoted ? trimmed.slice(1, -1) : trimmed
+  if (quoted) {
+    const decoded = cleaned.replace(/\\(u[0-9a-fA-F]{4}|[nrt\\"'])/g, (_match, escape: string) => {
+      if (escape[0] === 'u') return String.fromCharCode(parseInt(escape.slice(1), 16))
+      const escapes: Record<string, string> = { n: '\n', r: '\r', t: '\t', '\\': '\\', '"': '"', "'": "'" }
+      return escapes[escape]
+    })
+    return { kind: 'literal', value: decoded }
+  }
   const normalized = normalizeText(cleaned)
   if (/^-?\d+(?:[.,]\d+)?$/.test(cleaned)) {
     return { kind: 'literal', value: Number(cleaned.replace(',', '.')) }
@@ -94,13 +144,10 @@ function parseReferenceOrLiteral(
   preferMemory = false,
   allowMaybeMemory = false,
 ): Expression {
-  const trimmed = value.trim().replace(/\s+años?$/i, '')
-  const normalized = normalizeText(trimmed)
-  const explicitReference = normalized.match(
-    /^(?:el valor de|lo guardado como|lo que guardaste como) (.+)$/,
-  )
-  if (explicitReference)
-    return { kind: 'memory', name: normalizeMemoryName(explicitReference[1]) }
+  const trimmed = value.trim()
+  if ((trimmed.startsWith('\"') || trimmed.startsWith("'") || trimmed.startsWith('“')) && hasUnclosedQuote(trimmed)) throw new IsmaError('La cadena tiene una comilla sin cerrar.')
+  const explicitReference = explicitMemoryName(trimmed)
+  if (explicitReference) return { kind: 'memory', name: explicitReference }
   const quoted = isQuoted(trimmed)
   const literal = parseLiteral(trimmed)
   if (!quoted && typeof literal.value === 'string') {
@@ -121,27 +168,63 @@ function splitNaturalItems(
   line: number,
   label: string,
 ): string[] {
-  let withFinalSeparator = value.replace(/\s+(?:y|e)\s+([^,]+)$/i, ', $1')
-  const items = withFinalSeparator.split(',').map((item) => item.trim())
+  const masked = maskQuoted(value)
+  const separators = /,|\s+(?:y|e)\s+/gi
+  const items: string[] = []
+  let start = 0
+  let depth = 0
+  let scan = 0
+  for (const match of masked.matchAll(separators)) {
+    const index = match.index
+    while (scan < index) {
+      if (masked[scan] === '[') depth++
+      else if (masked[scan] === ']') depth--
+      scan++
+    }
+    if (depth > 0) continue
+    items.push(value.slice(start, index).trim())
+    start = index + match[0].length
+  }
+  items.push(value.slice(start).trim())
   if (items.some((item) => !item))
     throw new IsmaError(`${label} contiene un elemento vacío.`, { line })
   return items
 }
 
 function parseListItems(value: string, line: number): Expression[] {
-  const items = splitNaturalItems(value, line, 'La lista')
+  // el punto y coma también separa listas con decimales escritos con coma;
+  // [1,2,3] conserva su lectura de siempre.
+  const masked = maskQuoted(value)
+  const separators: number[] = []
+  let depth = 0
+  for (let i = 0; i < masked.length; i++) {
+    if (masked[i] === '[') depth++
+    else if (masked[i] === ']') depth--
+    else if (masked[i] === ';' && depth === 0) separators.push(i)
+  }
+  let items: string[]
+  if (separators.length) {
+    let start = 0
+    items = []
+    for (const index of separators) {
+      items.push(value.slice(start, index).trim())
+      start = index + 1
+    }
+    items.push(value.slice(start).trim())
+    if (items.some(item => !item)) throw new IsmaError('La lista contiene un elemento vacío.', { line })
+  } else items = splitNaturalItems(value, line, 'La lista')
   if (items.length > 10_000)
     throw new IsmaError(
       'Una lista no puede comenzar con más de 10000 elementos.',
       { line },
     )
-  return items.map((item) => parseReferenceOrLiteral(item, false, true))
+  return items.map((item) => parseExpression(item, line, false, true))
 }
 
 function parseObjectFields(
   value: string,
   line: number,
-): Array<{ name: string; value: Expression }> {
+): Array<{ name: string; value: Expression } | { key: Expression; value: Expression }> {
   const entries = splitNaturalItems(value, line, 'El objeto')
   if (entries.length > 10_000)
     throw new IsmaError(
@@ -149,20 +232,33 @@ function parseObjectFields(
       { line },
     )
   const fields = entries.map((entry) => {
-    const separator = entry.indexOf(':')
+    const masked = maskQuoted(entry)
+    let depth = 0
+    let separator = -1
+    for (let i = 0; i < masked.length; i++) {
+      if (masked[i] === '[' || masked[i] === '(') depth++
+      else if (masked[i] === ']' || masked[i] === ')') depth--
+      else if (masked[i] === ':' && depth === 0) { separator = i; break }
+    }
     if (separator <= 0 || separator === entry.length - 1) {
       throw new IsmaError(`No entiendo el campo '${entry}'.`, {
         line,
-        hint: 'Escribe cada campo como "nombre: valor".',
+        hint: 'Escribe cada campo como "nombre: valor" o "[clave]: valor".',
       })
     }
-    const name = normalizeText(entry.slice(0, separator))
-    let source = entry.slice(separator + 1).trim()
+    const rawName = entry.slice(0, separator).trim()
+    const source = entry.slice(separator + 1).trim()
+    if (rawName.startsWith('[') && rawName.endsWith(']')) {
+      const keySource = rawName.slice(1, -1).trim()
+      if (!keySource) throw new IsmaError('La clave dinámica del objeto está vacía.', { line })
+      return { key: parseExpression(keySource, line, true, false), value: parseExpression(source, line) }
+    }
+    const name = normalizeText(rawName)
     if (!name)
       throw new IsmaError('Un campo del objeto no tiene nombre.', { line })
     return { name, value: parseExpression(source, line) }
   })
-  const names = fields.map((field) => field.name)
+  const names = fields.flatMap((field) => 'name' in field ? [field.name] : [])
   if (new Set(names).size !== names.length) {
     throw new IsmaError('El objeto repite un campo.', {
       line,
@@ -189,7 +285,90 @@ function parseCall(
   return { name, arguments: argumentsList }
 }
 
+// el análisis es síncrono; el finally devuelve la profundidad aunque falle.
+const MAX_INLINE_DEPTH = 64
+let expressionDepth = 0
+let instructionDepth = 0
+let conditionDepth = 0
+let conditionNodes = 0
+const MAX_CONDITION_NODES = 512
+class ConditionComplexityError extends IsmaError {}
+
 function parseExpression(
+  value: string,
+  line: number,
+  preferMemory = false,
+  allowMaybeMemory = true,
+): Expression {
+  if (expressionDepth >= MAX_INLINE_DEPTH) throw new IsmaError('La expresión supera el límite de 64 niveles.', { line })
+  expressionDepth++
+  try { return parseExpressionInner(value, line, preferMemory, allowMaybeMemory) }
+  finally { expressionDepth-- }
+}
+
+type ArithmeticSplit = { index: number; length: number; operator: ArithmeticOperator; precedence: number }
+const ARITHMETIC_SPLIT_PATTERN = /\s+(sumado\s+a|multiplicado\s+por|dividido\s+entre|m[aá]s|menos|por|entre|m[oó]dulo)\s+/gi
+const ARITHMETIC_OPERATOR_INFO: Record<string, { operator: ArithmeticOperator; precedence: number }> = {
+  mas: { operator: 'sumar', precedence: 1 },
+  'sumado a': { operator: 'sumar', precedence: 1 },
+  menos: { operator: 'restar', precedence: 1 },
+  'multiplicado por': { operator: 'multiplicar', precedence: 2 },
+  por: { operator: 'multiplicar', precedence: 2 },
+  'dividido entre': { operator: 'dividir', precedence: 2 },
+  entre: { operator: 'dividir', precedence: 2 },
+  modulo: { operator: 'modulo', precedence: 2 },
+}
+
+function findTopLevelArithmeticSplits(value: string, line: number): ArithmeticSplit[] {
+  const masked = maskQuoted(value)
+  const matches = [...masked.matchAll(ARITHMETIC_SPLIT_PATTERN)]
+  if (matches.length === 0) return []
+  const splits: ArithmeticSplit[] = []
+  let depth = 0
+  let cursor = 0
+  for (const match of matches) {
+    const index = match.index ?? 0
+    while (cursor < index) {
+      if (masked[cursor] === '(') depth++
+      else if (masked[cursor] === ')' && --depth < 0)
+        throw new IsmaError('Los paréntesis del cálculo no están equilibrados.', { line })
+      cursor++
+    }
+    const info = ARITHMETIC_OPERATOR_INFO[normalizeText(match[1])]
+    if (depth === 0 && info)
+      splits.push({ index, length: match[0].length, ...info })
+    cursor = index + match[0].length
+  }
+  while (cursor < masked.length) {
+    if (masked[cursor] === '(') depth++
+    else if (masked[cursor] === ')' && --depth < 0)
+      throw new IsmaError('Los paréntesis del cálculo no están equilibrados.', { line })
+    cursor++
+  }
+  if (depth !== 0) throw new IsmaError('Los paréntesis del cálculo no están equilibrados.', { line })
+  return splits
+}
+
+function unwrapExpressionGroup(value: string, line: number): string | undefined {
+  if (!value.startsWith('(')) return undefined
+  const masked = maskQuoted(value)
+  let depth = 0
+  let wrapsWholeValue = true
+  for (let i = 0; i < masked.length; i++) {
+    if (masked[i] === '(') depth++
+    else if (masked[i] === ')') {
+      if (--depth < 0) throw new IsmaError('Los paréntesis del cálculo no están equilibrados.', { line })
+      if (depth === 0 && i !== masked.length - 1) wrapsWholeValue = false
+    }
+  }
+  if (depth !== 0) throw new IsmaError('Los paréntesis del cálculo no están equilibrados.', { line })
+  if (!wrapsWholeValue) return undefined
+  const inner = value.slice(1, -1).trim()
+  if (!inner) throw new IsmaError('Los paréntesis del cálculo no pueden estar vacíos.', { line })
+  return inner
+}
+
+function parseExpressionInner(
   value: string,
   line: number,
   preferMemory = false,
@@ -197,11 +376,30 @@ function parseExpression(
 ): Expression {
   const trimmed = value.trim()
   const normalized = normalizeText(trimmed)
+  if ((trimmed.startsWith('\"') || trimmed.startsWith("'") || trimmed.startsWith('“')) && hasUnclosedQuote(trimmed)) {
+    throw new IsmaError('La cadena tiene una comilla sin cerrar.', { line })
+  }
+  if (isQuoted(trimmed)) return parseLiteral(trimmed)
+  const grouped = unwrapExpressionGroup(trimmed, line)
+  if (grouped !== undefined) return parseExpression(grouped, line, preferMemory, allowMaybeMemory)
+  if (trimmed.startsWith('[')) {
+    const masked = maskQuoted(trimmed)
+    let depth = 0
+    for (let i = 0; i < masked.length; i++) {
+      if (masked[i] === '[') depth++
+      else if (masked[i] === ']') depth--
+      if (depth < 0 || (depth === 0 && i !== masked.length - 1))
+        throw new IsmaError('La lista tiene corchetes o contenido inesperados.', { line })
+    }
+    if (depth !== 0) throw new IsmaError('Falta cerrar los corchetes de la lista.', { line })
+    const inner = trimmed.slice(1, -1).trim()
+    return { kind: 'list', items: inner ? parseListItems(inner, line) : [] }
+  }
 
   let callMatch = trimmed.match(/^(?:el\s+)?resultado\s+de\s+(.+)$/i)
   if (callMatch) return { kind: 'call', ...parseCall(callMatch[1], line) }
 
-  // ojo con el orden de este regex, si va antes que callMatch rompe expresiones con "de"
+  // ojo: si este regex se adelanta a callMatch, se come expresiones con "de".
   const toJsonMatch = trimmed.match(
     /^(?:en\s+json\s+|json\s+de\s+|convierte\s+)(.+?)(?:\s+a\s+json)?$/i,
   )
@@ -245,7 +443,7 @@ function parseExpression(
     }
   }
 
-  const upperMatch = normalized.match(/^(?:en mayusculas|mayusculas de) (.+)$/)
+  const upperMatch = trimmed.match(/^(?:en\s+may[uú]sculas|may[uú]sculas\s+de)\s+(.+)$/i)
   if (upperMatch)
     return {
       kind: 'transform',
@@ -253,7 +451,7 @@ function parseExpression(
       value: parseExpression(upperMatch[1], line, false, true),
     }
 
-  let lowerMatch = normalized.match(/^(?:en minusculas|minusculas de) (.+)$/)
+  let lowerMatch = trimmed.match(/^(?:en\s+min[uú]sculas|min[uú]sculas\s+de)\s+(.+)$/i)
   if (lowerMatch)
     return {
       kind: 'transform',
@@ -271,7 +469,7 @@ function parseExpression(
       value: parseExpression(roundMatch[1], line, false, true),
     }
 
-  const lengthMatch = normalized.match(/^(?:la )?longitud de (.+)$/)
+  const lengthMatch = trimmed.match(/^(?:la\s+)?longitud\s+de\s+(.+)$/i)
   if (lengthMatch)
     return {
       kind: 'transform',
@@ -300,8 +498,10 @@ function parseExpression(
       target: 'object',
     }
   }
-  let countMatch = normalized.match(
-    /^(?:la )?(?:cantidad|numero) de (?:elementos? (?:de|en) )?(.+)$/,
+  const countMatch = normalized.match(
+    /^(?:la )?cantidad de (?:elementos? (?:de|en) )?(.+)$/,
+  ) ?? normalized.match(
+    /^(?:el )?numero de elementos? (?:de|en) (.+)$/,
   )
   if (countMatch)
     return {
@@ -350,63 +550,41 @@ function parseExpression(
       right: parseReferenceOrLiteral(moduloMatch[2], true),
     }
   }
-  const fieldMatch = normalized.match(/^el campo (.+) de (.+)$/)
+  const fieldMatch = trimmed.match(/^el\s+campo\s+(.+)\s+de\s+(.+)$/i)
   if (fieldMatch) {
     return {
       kind: 'field',
       source: parseReferenceOrLiteral(fieldMatch[2], true),
-      field: normalizeText(fieldMatch[1]),
+      field: fieldMatch[1].trim(),
     }
   }
 
   if (!isQuoted(trimmed) && !/^-?\d+\.\d+$/.test(trimmed)) {
-    const dotFieldMatch = trimmed.match(
-      /^([a-zA-ZáéíóúüñÁÉÍÓÚÜÑ][a-zA-ZáéíóúüñÁÉÍÓÚÜÑ0-9_]*)\.([a-zA-ZáéíóúüñÁÉÍÓÚÜÑ][a-zA-ZáéíóúüñÁÉÍÓÚÜÑ0-9_]*)$/,
-    )
-    if (dotFieldMatch) {
-      return {
-        kind: 'field',
-        source: { kind: 'memory', name: normalizeMemoryName(dotFieldMatch[1]) },
-        field: normalizeText(dotFieldMatch[2]),
-      }
+    const dotFieldPattern = /^[a-zA-ZáéíóúüñÁÉÍÓÚÜÑ][a-zA-ZáéíóúüñÁÉÍÓÚÜÑ0-9_]*(?:\.[a-zA-ZáéíóúüñÁÉÍÓÚÜÑ][a-zA-ZáéíóúüñÁÉÍÓÚÜÑ0-9_]*)+$/
+    if (dotFieldPattern.test(trimmed)) {
+      const [root, ...fields] = trimmed.split('.')
+      let source: Expression = { kind: 'memory', name: normalizeMemoryName(root) }
+      for (const field of fields) source = { kind: 'field', source, field }
+      return source
     }
   }
 
-  const operationPattern =
-    /\s+(mas|sumado a|menos|multiplicado por|por|dividido entre|entre|modulo)\s+/g
-  const operations = [...normalized.matchAll(operationPattern)]
-  if (operations.length > 1) {
-    throw new IsmaError(
-      'El cálculo contiene varias operaciones y podría ser ambiguo.',
-      {
-        line,
-        hint: 'Guarda cada cálculo en un paso separado.',
-      },
-    )
-  }
+  const operations = findTopLevelArithmeticSplits(trimmed, line)
   if (operations.length === 0)
     return parseReferenceOrLiteral(trimmed, preferMemory, allowMaybeMemory)
-  const match = operations[0]
-  const index = match.index
-  let left = trimmed.slice(0, index)
-  const right = trimmed.slice(index + match[0].length)
-  if (!left.trim() || !right.trim())
-    throw new IsmaError('El cálculo está incompleto.', { line })
-  const operators: Record<string, ArithmeticOperator> = {
-    mas: 'sumar',
-    'sumado a': 'sumar',
-    menos: 'restar',
-    'multiplicado por': 'multiplicar',
-    por: 'multiplicar',
-    'dividido entre': 'dividir',
-    entre: 'dividir',
-    modulo: 'modulo',
-  }
+  let split = operations[0]
+  for (const candidate of operations.slice(1))
+    if (candidate.precedence < split.precedence ||
+        (candidate.precedence === split.precedence && candidate.index > split.index))
+      split = candidate
+  const left = trimmed.slice(0, split.index).trim()
+  const right = trimmed.slice(split.index + split.length).trim()
+  if (!left || !right) throw new IsmaError('El cálculo está incompleto.', { line })
   return {
     kind: 'calculation',
-    left: parseReferenceOrLiteral(left, false, true),
-    operator: operators[match[1]],
-    right: parseReferenceOrLiteral(right, false, true),
+    left: parseExpression(left, line, false, true),
+    operator: split.operator,
+    right: parseExpression(right, line, false, true),
   }
 }
 function parseAtomicCondition(source: string, line: number): ConditionNode {
@@ -437,7 +615,7 @@ function parseAtomicCondition(source: string, line: number): ConditionNode {
   }
   const alwaysNormalized = normalized.replace(/\s+siempre\s+/g, ' ')
 
-  const symMatch = rawTrimmed.match(/^(.+?)\s*(>=|<=|!=|==|>|<)\s*(.+)$/)
+  const symMatch = maskQuoted(rawTrimmed).match(/^(.+?)\s*(>=|<=|!=|==|>|<)\s*(.+)$/)
   if (symMatch) {
     const symMap: Record<string, ComparisonOperator> = {
       '>=': 'mayor-o-igual',
@@ -449,9 +627,9 @@ function parseAtomicCondition(source: string, line: number): ConditionNode {
     }
     return {
       kind: 'compare',
-      left: parseExpression(symMatch[1], line, true, false),
+      left: parseExpression(rawTrimmed.slice(0, symMatch[1].length), line, true, false),
       operator: symMap[symMatch[2]],
-      right: parseExpression(symMatch[3], line),
+      right: parseExpression(rawTrimmed.slice(rawTrimmed.length - symMatch[3].length), line),
     }
   }
 
@@ -531,15 +709,17 @@ function parseAtomicCondition(source: string, line: number): ConditionNode {
     }
   }
 
-  const contentMatch = normalized.match(
-    /^(.+?) (no contiene|no contenga|no incluye|no incluya|contiene|contenga|incluye|incluya) (.+)$/,
-  )
-  if (contentMatch) {
+  const contentMatch = /\s+(no\s+)?(?:contiene|contenga|incluye|incluya)\s+(exactamente\s+)?/i.exec(maskQuoted(rawTrimmed))
+  if (contentMatch && contentMatch.index > 0) {
+    const left = rawTrimmed.slice(0, contentMatch.index)
+    const right = rawTrimmed.slice(contentMatch.index + contentMatch[0].length)
+    if (!right.trim()) throw new IsmaError('Falta el valor que debe contener.', { line })
+    const negated = Boolean(contentMatch[1]), exact = Boolean(contentMatch[2])
     return {
       kind: 'compare',
-      left: parseReferenceOrLiteral(contentMatch[1], true),
-      operator: contentMatch[2].startsWith('no ') ? 'no-contiene' : 'contiene',
-      right: parseExpression(contentMatch[3], line),
+      left: parseReferenceOrLiteral(left, true),
+      operator: exact ? (negated ? 'no-contiene-exacto' : 'contiene-exacto') : (negated ? 'no-contiene' : 'contiene'),
+      right: parseExpression(right, line),
     }
   }
 
@@ -550,12 +730,7 @@ function parseAtomicCondition(source: string, line: number): ConditionNode {
     const left = parseExpression(betweenMatch[1], line, true, false)
     const min = parseExpression(betweenMatch[2], line)
     const max = parseExpression(betweenMatch[3], line)
-    return {
-      kind: 'compound',
-      operator: 'y',
-      left: { kind: 'compare', left, operator: 'mayor-o-igual', right: min },
-      right: { kind: 'compare', left, operator: 'menor-o-igual', right: max },
-    }
+    return { kind: 'between', value: left, min, max }
   }
 
   const patterns: Array<[RegExp, ComparisonOperator]> = [
@@ -594,8 +769,12 @@ function parseAtomicCondition(source: string, line: number): ConditionNode {
     }
   }
 
+  if (['verdadero', 'cierto', 'si', 'falso', 'no', 'nulo', 'nada'].includes(normalized)) {
+    return { kind: 'truthy', value: parseLiteral(rawTrimmed), negated: false }
+  }
+
   const negatedBool = normalized.match(/^(?:no esta|no es|no) ([a-zñ0-9_ ]+)$/)
-  if (negatedBool && negatedBool[1].split(' ').length <= 3) {
+  if (negatedBool) {
     return {
       kind: 'truthy',
       value: { kind: 'memory', name: normalizeMemoryName(negatedBool[1]) },
@@ -604,8 +783,7 @@ function parseAtomicCondition(source: string, line: number): ConditionNode {
   }
 
   if (
-    /^[a-zñ][a-zñ0-9_ ]*$/.test(normalized) &&
-    normalized.split(' ').length <= 3
+    /^[a-zñ][a-zñ0-9_ ]*$/.test(normalized)
   ) {
     return {
       kind: 'truthy',
@@ -621,36 +799,80 @@ function parseAtomicCondition(source: string, line: number): ConditionNode {
 }
 
 function parseCondition(source: string, line: number): ConditionNode {
-  const orParts = source.split(/(?<!\b(?:mayor|menor))\s+o\s+(?!igual\b)/i)
+  if (conditionDepth === 0) conditionNodes = 0
+  if (conditionDepth >= MAX_INLINE_DEPTH) throw new ConditionComplexityError('La condición supera el límite de 64 niveles.', { line })
+  if (++conditionNodes > MAX_CONDITION_NODES) throw new ConditionComplexityError('La condición supera el límite seguro de componentes.', { line })
+  conditionDepth++
+  try { return parseConditionInner(source, line) }
+  finally { conditionDepth-- }
+}
+
+function maskGroupedConditions(source: string, line: number): { masked: string; outerGroup: boolean } {
+  const quoted = maskQuoted(source), chars = quoted.split('')
+  let depth = 0, outerGroup = quoted.startsWith('(')
+  for (let i = 0; i < quoted.length; i++) {
+    if (quoted[i] === '(') {
+      if (++depth > MAX_INLINE_DEPTH) throw new IsmaError('La condición supera el límite de 64 niveles.', { line })
+      chars[i] = '\u0001'
+    } else if (quoted[i] === ')') {
+      if (--depth < 0) throw new IsmaError('Hay un paréntesis de condición sin abrir.', { line })
+      chars[i] = '\u0001'
+      if (depth === 0 && i !== quoted.length - 1) outerGroup = false
+    } else if (depth > 0) chars[i] = '\u0001'
+  }
+  if (depth !== 0) throw new IsmaError('Falta cerrar un paréntesis de condición.', { line })
+  return { masked: chars.join(''), outerGroup }
+}
+
+function splitConditionParts(source: string, operator: 'y' | 'o', masked: string): string[] {
+  const parts: string[] = []
+  let start = 0
+  if (operator === 'o') {
+    const pattern = /(?<!\b(?:mayor|menor))\s+o\s+(?!igual\b)/gi
+    for (const match of masked.matchAll(pattern)) {
+      parts.push(source.slice(start, match.index))
+      start = match.index + match[0].length
+    }
+  } else {
+    // ese primer "y" después de "entre" es parte del rango, no un separador de lista.
+    let inRange = false
+    const pattern = /\bentre\b|\s+y\s+/gi
+    for (const match of masked.matchAll(pattern)) {
+      if (/^entre$/i.test(match[0])) { inRange = true; continue }
+      if (inRange) { inRange = false; continue }
+      parts.push(source.slice(start, match.index))
+      start = match.index + match[0].length
+    }
+  }
+  parts.push(source.slice(start))
+  return parts
+}
+
+function parseConditionInner(source: string, line: number): ConditionNode {
+  source = source.trim()
+  const grouped = maskGroupedConditions(source, line)
+  if (grouped.outerGroup) return parseCondition(source.slice(1, -1), line)
+  const orParts = splitConditionParts(source, 'o', grouped.masked)
+  if (orParts.length > MAX_CONDITION_NODES) throw new ConditionComplexityError('La condición supera el límite seguro de componentes.', { line })
   if (orParts.length > 1) {
     try {
-      return orParts
-        .map((part) => parseCondition(part, line))
-        .reduce((left, right) => ({
-          kind: 'compound',
-          operator: 'o',
-          left,
-          right,
-        }))
-    } catch {}
+      return orParts.map((part) => parseCondition(part, line)).reduce((left, right) => ({
+        kind: 'compound', operator: 'o', left, right,
+      }))
+    } catch (error) { if (error instanceof ConditionComplexityError) throw error }
   }
-
-  let andParts = source.split(/\s+y\s+/i)
+  const andParts = splitConditionParts(source, 'y', grouped.masked)
+  if (andParts.length > MAX_CONDITION_NODES) throw new ConditionComplexityError('La condición supera el límite seguro de componentes.', { line })
   if (andParts.length > 1) {
     try {
-      return andParts
-        .map((part) => parseAtomicCondition(part, line))
-        .reduce((left, right) => ({
-          kind: 'compound',
-          operator: 'y',
-          left,
-          right,
-        }))
-    } catch {}
+      return andParts.map((part) => parseCondition(part, line)).reduce((left, right) => ({
+        kind: 'compound', operator: 'y', left, right,
+      }))
+    } catch (error) { if (error instanceof ConditionComplexityError) throw error }
   }
-
   return parseAtomicCondition(source, line)
 }
+
 function validateStaticRepeat(expression: Expression, line: number): void {
   if (expression.kind !== 'literal' || typeof expression.value !== 'number')
     return
@@ -668,11 +890,14 @@ function validateStaticRepeat(expression: Expression, line: number): void {
   }
 }
 
-// las tuberias (pipelines) fueron un dolor de cabeza pero quedaron bastante limpias
-// falta añadir "agrupa por" en algun momento
 function parsePipelineStep(source: string, line: number): PipelineStep {
   let trimmed = source.trim()
   const normalized = normalizeText(trimmed)
+
+  const aliasedFilter = trimmed.match(/^filtra\s+cada\s+([a-záéíóúüñ][a-záéíóúüñ0-9_]*)\s+(?:donde|si|cuando)\s+(.+)$/i)
+  if (aliasedFilter) {
+    return { kind: 'filter', alias: normalizeMemoryName(aliasedFilter[1]), condition: parseCondition(aliasedFilter[2], line) }
+  }
 
   const filterMatch = trimmed.match(/^filtra\s+(?:donde|si|cuando)\s+(.+)$/i)
   if (filterMatch) {
@@ -753,13 +978,19 @@ function parseSchemaField(source: string, line: number): SchemaFieldSpec {
   }
   const type = typeMatch[1] as SchemaFieldType
   let constraint: SchemaFieldSpec['constraint']
+  let additionalConstraints: SchemaFieldSpec['additionalConstraints']
   if (typeMatch[2]) {
     const cond = parseAtomicCondition(`valor ${typeMatch[2]}`, line)
     if (cond.kind === 'compare') {
       constraint = { operator: cond.operator, value: cond.right }
+    } else if (cond.kind === 'between') {
+      constraint = { operator: 'mayor-o-igual', value: cond.min }
+      additionalConstraints = [{ operator: 'menor-o-igual', value: cond.max }]
+    } else {
+      throw new IsmaError(`No entiendo la restricción del esquema '${trimmed}'.`, { line })
     }
   }
-  return { name, type, ...(constraint ? { constraint } : {}) }
+  return { name, type, ...(constraint ? { constraint } : {}), ...(additionalConstraints ? { additionalConstraints } : {}) }
 }
 
 function parseMatchPattern(source: string, line: number): MatchPattern {
@@ -806,6 +1037,13 @@ function parseMatchPattern(source: string, line: number): MatchPattern {
 }
 
 export function parseInstruction(source: string, line: number): Instruction {
+  if (instructionDepth >= MAX_INLINE_DEPTH) throw new IsmaError('La instrucción supera el límite de 64 niveles.', { line })
+  instructionDepth++
+  try { return parseInstructionInner(source, line) }
+  finally { instructionDepth-- }
+}
+
+function parseInstructionInner(source: string, line: number): Instruction {
   let original = stripPolitePrefix(source)
   let normalized = normalizeText(original)
 
@@ -904,25 +1142,21 @@ export function parseInstruction(source: string, line: number): Instruction {
     }
   }
 
-  const emitMatch = original.match(
-    /^(?:emite|dispara(?:\s+el\s+evento)?|publica(?:\s+el\s+evento)?)\s+(.+?)(?:\s+con\s+(.+))?$/i,
-  )
-  if (
-    emitMatch &&
-    (isQuoted(emitMatch[1].trim()) || /^evento\s+/i.test(emitMatch[1].trim()))
-  ) {
-    const rawName = emitMatch[1]
-      .trim()
-      .replace(/^evento\s+/i, '')
-      .trim()
-    const eventName = normalizeText(
-      rawName.replace(/^(?:"|“|”|'|")|(?:"|“|”|'|")$/g, ''),
-    )
-    return {
-      kind: 'event-emit',
-      eventName,
-      ...(emitMatch[2] ? { payload: parseExpression(emitMatch[2], line) } : {}),
-      line,
+  const emitPrefix = original.match(/^(?:emite|dispara|publica)\s+/i)
+  if (emitPrefix) {
+    let remainder = original.slice(emitPrefix[0].length).trim()
+    const hasEventPrefix = /^(?:el\s+)?evento\s+/i.test(remainder)
+    remainder = remainder.replace(/^(?:el\s+)?evento\s+/i, '')
+    const separator = /\s+con\s+/i.exec(maskQuoted(remainder))
+    const rawName = (separator ? remainder.slice(0, separator.index) : remainder).trim()
+    const payload = separator ? remainder.slice(separator.index + separator[0].length).trim() : ''
+    if (isQuoted(rawName) || hasEventPrefix) {
+      return {
+        kind: 'event-emit',
+        eventName: normalizeText(stripMatchingQuotes(rawName)),
+        ...(payload ? { payload: parseExpression(payload, line) } : {}),
+        line,
+      }
     }
   }
 
@@ -992,11 +1226,11 @@ export function parseInstruction(source: string, line: number): Instruction {
     }
   }
 
-  const repeatMatch = normalized.match(/^repite\s+(.+?)\s+veces?\s+(.+)$/)
+  const repeatMatch = normalized.match(/^repite\s+(.+?)\s+(?:vez|veces)\s+(.+)$/)
   if (repeatMatch) {
     const times = parseExpression(repeatMatch[1], line)
     validateStaticRepeat(times, line)
-    const marker = /\s+veces?\s+/i.exec(original)
+    const marker = /\s+(?:vez|veces)\s+/i.exec(original)
     const nestedSource = marker
       ? original.slice(marker.index + marker[0].length)
       : repeatMatch[2]
@@ -1032,29 +1266,36 @@ export function parseInstruction(source: string, line: number): Instruction {
     /^(?:crea|define|abre)\s+(?:una\s+)?tabla\s+(?:llamada\s+)?(.+)$/i,
   )
   if (tableCreateMatch) {
-    const name = normalizeMemoryName(tableCreateMatch[1])
+    const name = normalizeMemoryName(stripMatchingQuotes(tableCreateMatch[1].trim()))
     if (!name) throw new IsmaError('Falta el nombre de la tabla.', { line })
     return { kind: 'table-create', name, line }
   }
 
-  const tableInsertMatch = original.match(
-    /^(?:guarda|inserta|añade|agrega)\s+en\s+(?:la\s+)?tabla\s+(.+?)\s+(.+)$/i,
-  )
-  if (tableInsertMatch) {
-    const table = normalizeMemoryName(tableInsertMatch[1])
-    return {
-      kind: 'table-insert',
-      table,
-      value: parseExpression(tableInsertMatch[2], line),
-      line,
+  const tableInsertPrefix = original.match(/^(?:guarda|inserta|añade|agrega)\s+en\s+(?:la\s+)?tabla\s+/i)
+  if (tableInsertPrefix) {
+    const remainder = original.slice(tableInsertPrefix[0].length).trim()
+    const separator = /\s+el\s+valor\s+/i.exec(maskQuoted(remainder))
+    let tableText: string
+    let valueText: string
+    if (separator) {
+      tableText = remainder.slice(0, separator.index).trim()
+      valueText = remainder.slice(separator.index + separator[0].length).trim()
+    } else {
+      const parts = remainder.match(/^("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|“[^”]*”|\S+)\s+(.+)$/)
+      if (!parts) throw new IsmaError('Faltan la tabla o el valor que quieres insertar.', { line })
+      tableText = parts[1]
+      valueText = parts[2]
     }
+    const table = normalizeMemoryName(stripMatchingQuotes(tableText))
+    if (!table || !valueText) throw new IsmaError('Faltan la tabla o el valor que quieres insertar.', { line })
+    return { kind: 'table-insert', table, value: parseExpression(valueText, line), line }
   }
 
   let tableQueryMatch = original.match(
     /^(?:busca|consulta)\s+en\s+(?:la\s+)?tabla\s+(.+?)(?:\s+donde\s+(.+?))?\s+(?:como|en)\s+(.+)$/i,
   )
   if (tableQueryMatch) {
-    const table = normalizeMemoryName(tableQueryMatch[1])
+    const table = normalizeMemoryName(stripMatchingQuotes(tableQueryMatch[1].trim()))
     const targetName = normalizeMemoryName(tableQueryMatch[3])
     if (!table || !targetName)
       throw new IsmaError('Faltan datos en la búsqueda de la tabla.', { line })
@@ -1080,7 +1321,7 @@ export function parseInstruction(source: string, line: number): Instruction {
   }
 
   const chartMatch = original.match(
-    /^(?:crea|muestra|dibuja|haz)\s+(?:un\s+)?gr[aá]fico(?:\s+de\s+(barras|l[ií]neas))?(?:\s+(.+?))?\s+con\s+(.+)$/i,
+    /^(?:crea|muestra|dibuja|haz)\s+(?:un\s+)?gr[aá]fico(?:\s+de\s+(barras|l[ií]neas))?(?:\s+llamad[oa])?(?:\s+(.+?))?\s+con\s+(?:datos\s+)?(.+)$/i,
   )
   if (chartMatch) {
     let chartType =
@@ -1088,7 +1329,7 @@ export function parseInstruction(source: string, line: number): Instruction {
         ? 'lineas'
         : 'barras'
     let title = chartMatch[2]
-      ? chartMatch[2].trim().replace(/^(?:"|“|”|'|")|(?:"|“|”|'|")$/g, '')
+      ? stripMatchingQuotes(chartMatch[2])
       : 'Gráfico'
     const entries = splitNaturalItems(chartMatch[3], line, 'El gráfico')
     const items = entries.map((entry) => {
@@ -1099,10 +1340,7 @@ export function parseInstruction(source: string, line: number): Instruction {
           hint: 'Escribe cada dato como "Etiqueta: número".',
         })
       }
-      const label = entry
-        .slice(0, sep)
-        .trim()
-        .replace(/^(?:"|“|”|'|")|(?:"|“|”|'|")$/g, '')
+      const label = stripMatchingQuotes(entry.slice(0, sep))
       const value = parseExpression(
         entry.slice(sep + 1).trim(),
         line,
@@ -1125,6 +1363,15 @@ export function parseInstruction(source: string, line: number): Instruction {
     return { kind: 'web-create', ...webHeader, elements: [], line }
   }
 
+  // fuera de un bloque web, «muestra un texto/una lista» imprime; dentro
+  // se convierte en un elemento visual.
+  const printTyped = original.match(/^muestra\s+(?:un\s+texto|una\s+lista)\s+(.+)$/i)
+  if (printTyped) return { kind: 'print', text: printTyped[1], line }
+  const webAddPrefix = original.match(/^(?:añade|agrega|pon|muestra|incluye|coloca|crea)\s+a\s+la\s+p[aá]gina\s+web\s+(.+)$/i)
+  const explicitWebElement = webAddPrefix
+    ? parseWebElementLine(`Pon ${webAddPrefix[1]}`, line)
+    : null
+  if (explicitWebElement) return { kind: 'web-add', element: explicitWebElement, line }
   const webElement = parseWebElementLine(original, line)
   if (webElement) {
     return { kind: 'web-add', element: webElement, line }
@@ -1133,12 +1380,10 @@ export function parseInstruction(source: string, line: number): Instruction {
   const jsonFormat = /\s+usando\s+json$/i.test(original)
   const fileSource = original.replace(/\s+usando\s+json$/i, '').trim()
   const fileReadMatch = fileSource.match(
-    /^(?:lee|carga)\s+(?:el\s+)?archivo\s+(.+?)\s+como\s+(.+)$/i,
+    /^(?:lee|carga)\s+(?:el\s+)?archivo\s+("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|“[^”]*”|.+?)\s+como\s+(.+)$/i,
   )
   if (fileReadMatch) {
-    const filePath = fileReadMatch[1]
-      .trim()
-      .replace(/^(?:"|“|”)|(?:"|“|”)$/g, '')
+    const filePath = parseFilePath(fileReadMatch[1], line)
     const name = normalizeMemoryName(fileReadMatch[2])
     if (!filePath)
       throw new IsmaError('Falta la ruta del archivo que quieres leer.', {
@@ -1159,12 +1404,10 @@ export function parseInstruction(source: string, line: number): Instruction {
   }
 
   const fileWriteMatch = fileSource.match(
-    /^(?:escribe|guarda)\s+en\s+(?:el\s+)?archivo\s+(.+?)\s+(?:(?:el valor de|lo guardado como)\s+(.+)|(.+))$/i,
+    /^(?:escribe|guarda)\s+en\s+(?:el\s+)?archivo\s+("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|“[^”]*”|\S+)\s+(?:(?:el valor de|lo guardado como)\s+(.+)|(.+))$/i,
   )
   if (fileWriteMatch) {
-    const filePath = fileWriteMatch[1]
-      .trim()
-      .replace(/^(?:"|“|”)|(?:"|“|”)$/g, '')
+    const filePath = parseFilePath(fileWriteMatch[1], line)
     if (!filePath)
       throw new IsmaError('Falta la ruta del archivo que quieres escribir.', {
         line,
@@ -1188,9 +1431,7 @@ export function parseInstruction(source: string, line: number): Instruction {
     /^(?:escribe|guarda)\s+(.+?)\s+en\s+(?:el\s+)?archivo\s+(.+)$/i,
   )
   if (naturalFileWriteMatch && !/\ben\s+(?:la\s+)?tabla\b/i.test(fileSource)) {
-    const filePath = naturalFileWriteMatch[2]
-      .trim()
-      .replace(/^(?:"|“|”)|(?:"|“|”)$/g, '')
+    const filePath = parseFilePath(naturalFileWriteMatch[2], line)
     if (!filePath)
       throw new IsmaError('Falta la ruta del archivo que quieres escribir.', {
         line,
@@ -1207,7 +1448,63 @@ export function parseInstruction(source: string, line: number): Instruction {
   const callMatch = original.match(
     /^(?:haz|ejecuta|realiza|llama\s+a)\s+(.+)$/i,
   )
-  if (callMatch) return { kind: 'call', ...parseCall(callMatch[1], line), line }
+  if (callMatch && !/^haz\s+que\s+.+?\s+sea\s+.+$/i.test(original))
+    return { kind: 'call', ...parseCall(callMatch[1], line), line }
+
+  const positionalUpdatePrefix = maskQuoted(original).match(
+    /^(?:actualiza|cambia)\s+el\s+elemento\s+/i,
+  )
+  if (positionalUpdatePrefix) {
+    const masked = maskQuoted(original)
+    const deSeparator = /\s+de\s+/gi
+    deSeparator.lastIndex = positionalUpdatePrefix[0].length
+    const deMatch = deSeparator.exec(masked)
+    const incompleteHint = 'Escribe "Actualiza el elemento 1 de lista a 9".'
+    if (!deMatch)
+      throw new IsmaError('Falta indicar la lista después de la posición.', {
+        line,
+        hint: incompleteHint,
+      })
+    const positionSource = original
+      .slice(positionalUpdatePrefix[0].length, deMatch.index)
+      .trim()
+    const targetStart = deMatch.index + deMatch[0].length
+    const remainder = masked.slice(targetStart)
+    const valueSeparator = /\s+(?:a|con\s+(?:el\s+)?valor)\s+/i.exec(remainder)
+    if (!valueSeparator)
+      throw new IsmaError('Falta indicar el nuevo valor del elemento.', {
+        line,
+        hint: incompleteHint,
+      })
+    const targetSource = original
+      .slice(targetStart, targetStart + valueSeparator.index)
+      .trim()
+    const valueStart = targetStart + valueSeparator.index + valueSeparator[0].length
+    const valueSource = original.slice(valueStart).trim()
+    const name = normalizeMemoryName(targetSource)
+    if (!positionSource)
+      throw new IsmaError('Falta indicar la posición que quieres actualizar.', {
+        line,
+        hint: incompleteHint,
+      })
+    if (!name)
+      throw new IsmaError('Falta el nombre de la lista que quieres actualizar.', {
+        line,
+        hint: incompleteHint,
+      })
+    if (!valueSource)
+      throw new IsmaError('Falta el nuevo valor del elemento.', {
+        line,
+        hint: incompleteHint,
+      })
+    return {
+      kind: 'set-index',
+      name,
+      position: parseExpression(positionSource, line, true),
+      value: parseExpression(valueSource, line),
+      line,
+    }
+  }
 
   if (/^(?:actualiza|cambia)\s+el\s+campo(?:\s|$)/i.test(original)) {
     const setFieldMatch = original.match(
@@ -1222,7 +1519,7 @@ export function parseInstruction(source: string, line: number): Instruction {
         },
       )
     }
-    const field = normalizeText(setFieldMatch[1] ?? '')
+    const field = (setFieldMatch[1] ?? '').trim()
     const name = normalizeMemoryName(setFieldMatch[2] ?? '')
     const valueSource = (setFieldMatch[3] ?? '').trim()
     if (!field)
@@ -1245,7 +1542,7 @@ export function parseInstruction(source: string, line: number): Instruction {
     }
   }
 
-  // añadir campos a objetos. cuidado con el orden pq "añade X a Y" (listas) va despues
+  // ojo con el orden: «añade x a y» va por el camino de listas antes que el de objetos.
   if (/^(?:añade|agrega)\s+el\s+campo(?:\s|$)/i.test(original)) {
     const addFieldMatch = original.match(
       /^(?:añade|agrega)\s+el\s+campo(?:\s+(.*?))?\s+a\s+(.*?)\s+(?:con\s+(?:el\s+)?valor|como)(?:\s+(.*))?$/i,
@@ -1297,7 +1594,7 @@ export function parseInstruction(source: string, line: number): Instruction {
         },
       )
     }
-    const field = normalizeText(removeFieldMatch[1] ?? '')
+    const field = (removeFieldMatch[1] ?? '').trim()
     const name = normalizeMemoryName(removeFieldMatch[2] ?? '')
     if (!field)
       throw new IsmaError('Falta el nombre del campo que quieres eliminar.', {
@@ -1327,7 +1624,7 @@ export function parseInstruction(source: string, line: number): Instruction {
     return {
       kind: 'set-field',
       name: normalizeMemoryName(dotFieldUpdate[1]),
-      field: normalizeText(dotFieldUpdate[2]),
+      field: dotFieldUpdate[2],
       value: parseExpression(dotFieldUpdate[3], line),
       line,
     }
@@ -1401,26 +1698,28 @@ export function parseInstruction(source: string, line: number): Instruction {
     }
   }
 
-  const appendMatch = original.match(
-    /^(?:añade|agrega|mete|incluye)\s+(.+?)\s+(?:a|en)\s+(.+)$/i,
-  )
-  if (appendMatch) {
+  // no separamos operandos por preposiciones que estén dentro de comillas.
+  const maskedCollection = maskQuoted(original)
+  const appendMatch = /^(?:añade|agrega|mete|incluye)\s+(.+?)\s+(?:a|en)\s+(.+)$/di.exec(maskedCollection)
+  if (appendMatch?.indices) {
+    const [startValue, endValue] = appendMatch.indices[1]
+    const [startName, endName] = appendMatch.indices[2]
     return {
       kind: 'append',
-      name: normalizeMemoryName(appendMatch[2]),
-      value: parseExpression(appendMatch[1], line),
+      name: normalizeMemoryName(original.slice(startName, endName)),
+      value: parseExpression(original.slice(startValue, endValue), line),
       line,
     }
   }
 
-  const removeMatch = original.match(
-    /^(?:quita|elimina|saca)\s+(.+?)\s+de\s+(.+)$/i,
-  )
-  if (removeMatch) {
+  const removeMatch = /^(?:quita|elimina|saca)\s+(.+?)\s+de\s+(.+)$/di.exec(maskedCollection)
+  if (removeMatch?.indices) {
+    const [startValue, endValue] = removeMatch.indices[1]
+    const [startName, endName] = removeMatch.indices[2]
     return {
       kind: 'remove',
-      name: normalizeMemoryName(removeMatch[2]),
-      value: parseExpression(removeMatch[1], line),
+      name: normalizeMemoryName(original.slice(startName, endName)),
+      value: parseExpression(original.slice(startValue, endValue), line),
       line,
     }
   }
@@ -1473,7 +1772,7 @@ export function parseInstruction(source: string, line: number): Instruction {
   }
 
   let naturalAssign = original.match(
-    /^([a-zA-ZáéíóúüñÁÉÍÓÚÜÑ][a-zA-ZáéíóúüñÁÉÍÓÚÜÑ0-9_ ]{0,32}?)\s+(?:es|vale)\s+(.+)$/,
+    /^([a-zA-ZáéíóúüñÁÉÍÓÚÜÑ][a-zA-ZáéíóúüñÁÉÍÓÚÜÑ0-9_ ]{0,32}?)\s+(?:es|vale)\s+(.+)$/i,
   )
   if (naturalAssign) {
     const candidateName = normalizeMemoryName(naturalAssign[1])
@@ -1485,7 +1784,6 @@ export function parseInstruction(source: string, line: number): Instruction {
       'tarea',
       'fin',
       'devuelve',
-      'cuenta',
       'desde',
       'segun',
       'intenta',
@@ -1523,13 +1821,14 @@ type SequenceResult = {
   instructions: Instruction[]
   functions: IsmaFunction[]
   nextIndex: number
-  terminator?: 'fin' | 'si-no' | 'si-falla'
+  terminator?: 'fin' | 'si-no' | 'si-falla' | 'caso'
   catchErrorName?: string
 }
 
 type ParseContext = {
   allowFunctions: boolean
   inFunction: boolean
+  stopAtMatchCase?: boolean
 }
 
 function isEndKeyword(normalized: string): boolean {
@@ -1569,7 +1868,7 @@ function parseCatchHeader(normalized: string): {
 
 function isMatchCaseLine(rawTrimmed: string): boolean {
   const norm = normalizeText(rawTrimmed)
-  return /^(?:si es|cuando es|caso|en otro caso|en cualquier otro caso|si no|sino|por defecto)\b/.test(
+  return /^(?:si es|cuando es|caso|en otro caso|en cualquier otro caso|si no|sino|por defecto|otro)\b/.test(
     norm,
   )
 }
@@ -1614,6 +1913,11 @@ function parseSequenceBody(
     }
     if (isEndKeyword(normalized))
       return { instructions, functions, nextIndex: index, terminator: 'fin' }
+    if (context.stopAtMatchCase && isMatchCaseLine(rawTrimmed)) {
+      const masked = maskQuoted(rawTrimmed)
+      if (rawTrimmed.endsWith(':') || masked.includes('->') || /\s+entonces\s+/i.test(masked))
+        return { instructions, functions, nextIndex: index, terminator: 'caso' }
+    }
     if (isElseKeyword(normalized)) {
       return { instructions, functions, nextIndex: index, terminator: 'si-no' }
     }
@@ -1657,12 +1961,11 @@ function parseSequenceBody(
           closed = true
           break
         }
-        // estoy sufriendo ayuda cf
-        // 2 putos meses peleandome con el "Segun" y las flechas -> para q al final funcione a base de indexOf
-        // console.log('DEBUG match line:', lineRaw)
-        const arrowIdx = lineRaw.indexOf('->')
+        // primero tapamos lo que está entre comillas; así una flecha citada no parte el caso.
+        const maskedLine = maskQuoted(lineRaw)
+        const arrowIdx = maskedLine.indexOf('->')
         const entoncesMatch =
-          arrowIdx === -1 ? /\s+entonces\s+/i.exec(lineRaw) : null
+          arrowIdx === -1 ? /\s+entonces\s+/i.exec(maskedLine) : null
         if (arrowIdx > 0 || entoncesMatch) {
           const splitIdx = arrowIdx > 0 ? arrowIdx : entoncesMatch!.index
           const sepLen = arrowIdx > 0 ? 2 : entoncesMatch![0].length
@@ -1688,17 +1991,11 @@ function parseSequenceBody(
             lines[cursor].number,
           )
           const caseLine = lines[cursor].number
-          const bodyLines: SourceLine[] = []
-          cursor++
-          while (cursor < lines.length) {
-            let subRaw = lines[cursor].source.trim()
-            const subNorm = normalizeText(subRaw)
-            if (isEndKeyword(subNorm) || (subRaw && isMatchCaseLine(subRaw)))
-              break
-            bodyLines.push(lines[cursor])
-            cursor++
-          }
-          const subSeq = parseSequence(bodyLines, 0, blockChildContext)
+          const subSeq = parseSequence(lines, cursor + 1, {
+            ...blockChildContext,
+            stopAtMatchCase: true,
+          })
+          cursor = subSeq.nextIndex
           cases.push({ pattern, body: subSeq.instructions, line: caseLine })
           continue
         }
@@ -1905,17 +2202,15 @@ function parseSequenceBody(
     }
 
     const eventListenHeader = headerOriginal.match(
-      /^cuando\s+(?:ocurra|suceda|llegue)(?:\s+el\s+evento)?\s+(.+?)(?:\s+con\s+([a-zA-ZáéíóúüñÁÉÍÓÚÜÑ0-9_ ]+))?$/i,
+      /^cuando\s+(?:ocurra|suceda|llegue)(?:\s+el\s+evento)?\s+(.+)$/i,
     )
     if (eventListenHeader) {
-      const eventName = normalizeText(
-        eventListenHeader[1]
-          .trim()
-          .replace(/^(?:"|“|”|'|")|(?:"|“|”|'|")$/g, ''),
-      )
-      const payloadName = eventListenHeader[2]
-        ? normalizeMemoryName(eventListenHeader[2])
-        : undefined
+      const remainder = eventListenHeader[1]
+      const separator = /\s+con\s+/i.exec(maskQuoted(remainder))
+      const rawName = (separator ? remainder.slice(0, separator.index) : remainder).trim()
+      const payload = separator ? remainder.slice(separator.index + separator[0].length).trim() : ''
+      const eventName = normalizeText(stripMatchingQuotes(rawName))
+      const payloadName = payload ? normalizeMemoryName(payload) : undefined
       let body = parseSequence(lines, index + 1, blockChildContext)
       if (body.terminator !== 'fin') {
         throw new IsmaError(
@@ -2022,7 +2317,7 @@ function parseSequenceBody(
         }
         break
       }
-      if (closed && looksLikeBlock) {
+      if (closed && (looksLikeBlock || rawTrimmed.endsWith(':'))) {
         instructions.push({
           kind: 'web-create',
           ...webHeader,
@@ -2051,8 +2346,8 @@ function parseSequenceBody(
       ) ??
       (rawTrimmed.endsWith(':') &&
       !/^para cada /.test(headerNormalized) &&
-      !/^para [^ ]+ desde .+ hasta .+$/.test(headerNormalized)
-        ? headerNormalized.match(/^para (.+?)(?: (?:a|con|necesita) (.+))?$/)
+      !/^para .+ desde .+ hasta .+$/.test(headerNormalized)
+        ? headerNormalized.match(/^para (.+?)(?: (?:con|necesita) (.+))?$/)
         : null)
     if (functionMatch) {
       if (!context.allowFunctions) {
@@ -2124,7 +2419,7 @@ function parseSequenceBody(
     }
 
     let namedRangeMatch = headerNormalized.match(
-      /^para ([^ ]+) desde (.+?) hasta (.+)$/,
+      /^para (.+?) desde (.+?) hasta (.+)$/,
     )
     let rangeMatch = namedRangeMatch
       ? [
@@ -2158,16 +2453,14 @@ function parseSequenceBody(
     }
 
     const forEachMatch =
-      headerNormalized.match(/^(?:para|por) cada (.+?) (?:de|en) (.+)$/) ??
-      headerNormalized.match(/^recorre (.+?) como (.+)$/)
+      headerOriginal.match(/^(?:para|por)\s+cada\s+(.+?)\s+(?:de|en)\s+(.+)$/i) ??
+      headerOriginal.match(/^recorre\s+(.+?)\s+como\s+(.+)$/i)
     if (forEachMatch) {
       let isRecorre = headerNormalized.startsWith('recorre ')
       const itemName = normalizeMemoryName(
         isRecorre ? forEachMatch[2] : forEachMatch[1],
       )
-      const sourceName = normalizeMemoryName(
-        isRecorre ? forEachMatch[1] : forEachMatch[2],
-      )
+      const source = parseExpression(isRecorre ? forEachMatch[1] : forEachMatch[2], current.number, true, false)
       const body = parseSequence(lines, index + 1, childContext)
       if (body.terminator !== 'fin') {
         throw new IsmaError(
@@ -2177,7 +2470,7 @@ function parseSequenceBody(
       }
       instructions.push({
         kind: 'for-each',
-        source: { kind: 'memory', name: sourceName },
+        source,
         itemName,
         body: body.instructions,
         line: current.number,
@@ -2187,8 +2480,8 @@ function parseSequenceBody(
     }
 
     const blockRepeat =
-      headerNormalized.match(/^repite (.+) veces?$/) ??
-      headerNormalized.match(/^haz(?: esto|lo)? (.+) veces?$/)
+      headerNormalized.match(/^repite (.+) (?:vez|veces)$/) ??
+      headerNormalized.match(/^haz(?: esto|lo)? (.+) (?:vez|veces)$/)
     if (blockRepeat) {
       const times = parseExpression(blockRepeat[1], current.number)
       validateStaticRepeat(times, current.number)
@@ -2274,6 +2567,10 @@ function validateCondition(
   if (condition.kind === 'compare') {
     validateExpression(condition.left, line)
     validateExpression(condition.right, line)
+  } else if (condition.kind === 'between') {
+    validateExpression(condition.value, line)
+    validateExpression(condition.min, line)
+    validateExpression(condition.max, line)
   } else if (condition.kind === 'truthy') {
     validateExpression(condition.value, line)
   } else {
@@ -2315,9 +2612,10 @@ function validateCalls(
     if (expression.kind === 'list')
       expression.items.forEach((item) => validateExpression(item, line))
     else if (expression.kind === 'object')
-      expression.fields.forEach((field) =>
-        validateExpression(field.value, line),
-      )
+      expression.fields.forEach((field) => {
+        if ('key' in field) validateExpression(field.key, line)
+        validateExpression(field.value, line)
+      })
     else if (expression.kind === 'count')
       validateExpression(expression.value, line)
     else if (expression.kind === 'keys')
@@ -2355,6 +2653,9 @@ function validateCalls(
       instruction.kind === 'file-write' ||
       instruction.kind === 'table-insert'
     ) {
+      validateExpression(instruction.value, instruction.line)
+    } else if (instruction.kind === 'set-index') {
+      validateExpression(instruction.position, instruction.line)
       validateExpression(instruction.value, instruction.line)
     } else if (instruction.kind === 'change')
       validateExpression(instruction.value, instruction.line)
@@ -2417,6 +2718,11 @@ function validateCalls(
       validateExpression(instruction.message, instruction.line)
     } else if (instruction.kind === 'test-block') {
       validateCalls(instruction.body, functions)
+    } else if (instruction.kind === 'schema-define') {
+      for (const field of instruction.fields) {
+        if (field.constraint) validateExpression(field.constraint.value, instruction.line)
+        for (const constraint of field.additionalConstraints ?? []) validateExpression(constraint.value, instruction.line)
+      }
     } else if (instruction.kind === 'schema-validate') {
       validateExpression(instruction.target, instruction.line)
     } else if (instruction.kind === 'pipeline') {
@@ -2445,11 +2751,18 @@ function validateCalls(
 }
 
 const PARSE_CACHE_LIMIT = 256
+// el cache también tiene tope de caracteres retenidos; contamos unidades utf-16.
+const PARSE_CACHE_SOURCE_BYTES = 2_000_000
 const parseCache = new Map<string, Program>()
+let parseCacheSourceBytes = 0
 
-export function parseProgram(source: string): Program {
-  const cached = parseCache.get(source)
-  if (cached) return cached
+export function parseProgram(source: string, knownFunctions?: ReadonlyMap<string, IsmaFunction>): Program {
+  const cached = knownFunctions ? undefined : parseCache.get(source)
+  if (cached) {
+    parseCache.delete(source)
+    parseCache.set(source, cached)
+    return structuredClone(cached)
+  }
 
   const lines = source
     .split(/\r?\n/)
@@ -2475,14 +2788,16 @@ export function parseProgram(source: string): Program {
     })
   }
 
-  const functions = new Map<string, IsmaFunction>()
+  const functions = new Map(knownFunctions)
+  const declaredHere = new Set<string>()
   for (const definition of result.functions) {
-    if (functions.has(definition.name)) {
+    if (declaredHere.has(definition.name)) {
       throw new IsmaError(
         `La tarea '${definition.name}' está definida más de una vez.`,
         { line: definition.line },
       )
     }
+    declaredHere.add(definition.name)
     functions.set(definition.name, definition)
   }
   validateCalls(result.instructions, functions)
@@ -2492,7 +2807,16 @@ export function parseProgram(source: string): Program {
     instructions: result.instructions,
     functions: result.functions,
   }
-  if (parseCache.size >= PARSE_CACHE_LIMIT) parseCache.clear()
-  parseCache.set(source, program)
+  if (!knownFunctions && source.length * 2 <= PARSE_CACHE_SOURCE_BYTES) {
+    const bytes = source.length * 2
+    while (parseCache.size >= PARSE_CACHE_LIMIT || parseCacheSourceBytes + bytes > PARSE_CACHE_SOURCE_BYTES) {
+      const oldest = parseCache.keys().next().value as string
+      parseCache.delete(oldest)
+      parseCacheSourceBytes -= oldest.length * 2
+    }
+    parseCache.set(source, program)
+    parseCacheSourceBytes += bytes
+    return structuredClone(program)
+  }
   return program
 }

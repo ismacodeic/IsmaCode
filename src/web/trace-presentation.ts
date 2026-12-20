@@ -29,6 +29,7 @@ const instructionNames: Record<Instruction['kind'], string> = {
   store: 'Guardar un valor',
   'add-field': 'Añadir un campo',
   'set-field': 'Actualizar un campo',
+  'set-index': 'Actualizar un elemento de una lista',
   'remove-field': 'Eliminar un campo',
   change: 'Cambiar un valor',
   append: 'Añadir un valor',
@@ -71,7 +72,33 @@ export function formatTraceValue(value: IsmaValue | undefined): string {
   if (value === false) return 'falso'
   if (typeof value === 'string' || typeof value === 'number')
     return String(value)
-  return JSON.stringify(value)
+  const seen = new WeakSet<object>()
+  let remaining = 200
+  function format(item: IsmaValue, depth: number): string {
+    if (--remaining < 0 || depth > 20) return '…'
+    if (item === null || typeof item !== 'object') {
+      return typeof item === 'string'
+        ? JSON.stringify(item.length > 200 ? item.slice(0, 200) + '…' : item)
+        : JSON.stringify(item)
+    }
+    if (seen.has(item)) return '"[referencia repetida]"'
+    seen.add(item)
+    if (Array.isArray(item)) {
+      const parts: string[] = []
+      for (const child of item) {
+        if (remaining <= 0) { parts.push('…'); break }
+        parts.push(format(child, depth + 1))
+      }
+      return `[${parts.join(',')}]`
+    }
+    const parts: string[] = []
+    for (const key of Object.keys(item)) {
+      if (remaining <= 0) { parts.push('…'); break }
+      parts.push(`${JSON.stringify(key.slice(0, 200))}:${format(item[key], depth + 1)}`)
+    }
+    return `{${parts.join(',')}}`
+  }
+  return format(value, 0)
 }
 
 export function presentTraceEvent(event: TraceEvent): TracePresentation {

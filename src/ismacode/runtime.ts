@@ -1,33 +1,40 @@
-import { findClosestMatch, IsmaError } from './errors.js'
+import { findClosestMatch, IsmaError, IsmaSandboxError } from './errors.js'
+import { renderTextWithMemory, resolveBracedToken } from './formatting.js'
 import { executeProgramJit } from './jit.js'
 import {
   calculate,
   cloneRecord,
+  compareValues,
   DEFAULT_MAX_STEPS,
   MAX_LIST_ITEMS,
+  MAX_CALL_DEPTH,
   MAX_OBJECT_FIELDS,
   MAX_OUTPUT_CHARS,
   MAX_OUTPUT_LINES,
+  MAX_STRING_LENGTH,
   MAX_TRACE_EVENTS,
   MAX_WHILE_ITERATIONS,
   parseJson,
   readField,
+  randomInteger,
   valuesEqual,
 } from './shared.js'
 import {
   displayValue,
-  isForbiddenKey,
+  countTextGraphemes,
+  boundedJsonStringify,
+  withFormatTimeLimit,
   normalizeMemoryName,
   normalizeText,
 } from './text.js'
 import type {
-  ComparisonOperator,
   ConditionNode,
   ExecutionResult,
   Expression,
   Instruction,
   IsmaArtifact,
   IsmaFileSystem,
+  IsmaFunction,
   IsmaRecord,
   IsmaValue,
   Program,
@@ -40,19 +47,22 @@ import type {
   WebPageArtifact,
 } from './types.js'
 
-// motor interprete por AST (el original q hice antes de meter el jit)
+// intérprete por ast; el jit tiene su propia ruta y ambos deberían dar lo mismo.
 
 export interface RuntimeOptions {
   write?: (text: string) => void
   initialMemory?: ReadonlyMap<string, IsmaValue>
   files?: IsmaFileSystem
   trace?: (event: TraceEvent) => void
+  /** máximo de eventos, sin contar el aviso final ni superar el límite global. */
+  maxTraceEvents?: number
   maxSteps?: number
   maxTimeMs?: number
   engine?: 'auto' | 'jit' | 'interpreter'
+  /** con engine: 'jit', rechaza el fallback en vez de usar el intérprete. */
+  strictEngine?: boolean
 }
 
-class IsmaSandboxError extends IsmaError {}
 
 function missingMemoryError(
   name: string,
@@ -82,7 +92,21 @@ function fileFailure(
     hint: 'Comprueba la ruta y recuerda que los archivos deben estar dentro del proyecto.',
   })
 }
+type ArrayOwnership = { owned: WeakSet<IsmaValue[]>; shared: WeakSet<IsmaValue[]>; readOnlyDepth: number }
+type FunctionCaller = (name: string, argumentsList: IsmaValue[], line: number, requireResult: boolean) => IsmaValue | undefined
+
 function readExpression(
+  expression: Expression, memory: ReadonlyMap<string, IsmaValue>, line: number,
+  callFunction: FunctionCaller, ownership: ArrayOwnership,
+): IsmaValue {
+  const result = readExpressionInner(expression, memory, line, callFunction, ownership)
+  if (Array.isArray(result)) {
+    if (expression.kind === 'list' || expression.kind === 'keys' || expression.kind === 'from-json') ownership.owned.add(result)
+    else if (ownership.readOnlyDepth === 0) ownership.shared.add(result)
+  }
+  return result
+}
+function readExpressionInner(
   expression: Expression,
   memory: ReadonlyMap<string, IsmaValue>,
   line: number,
@@ -92,6 +116,7 @@ function readExpression(
     line: number,
     requireResult: boolean,
   ) => IsmaValue | undefined,
+  ownership: ArrayOwnership,
 ): IsmaValue {
   if (expression.kind === 'literal') return expression.value
   if (expression.kind === 'maybe-memory') {
@@ -101,25 +126,17 @@ function readExpression(
   }
   if (expression.kind === 'call') {
     const argumentsList = expression.arguments.map((argument) =>
-      readExpression(argument, memory, line, callFunction),
+      readExpression(argument, memory, line, callFunction, ownership),
     )
     return callFunction(expression.name, argumentsList, line, true) as IsmaValue
   }
   if (expression.kind === 'random-number') {
-    let min = readExpression(expression.min, memory, line, callFunction)
-    const max = readExpression(expression.max, memory, line, callFunction)
-    if (typeof min !== 'number' || typeof max !== 'number') {
-      throw new IsmaError(
-        'Para elegir un número al azar necesito dos números.',
-        { line },
-      )
-    }
-    const low = Math.ceil(Math.min(min, max))
-    const high = Math.floor(Math.max(min, max))
-    return Math.floor(Math.random() * (high - low + 1)) + low
+    let min = readExpression(expression.min, memory, line, callFunction, ownership)
+    const max = readExpression(expression.max, memory, line, callFunction, ownership)
+    return randomInteger(min, max, line)
   }
   if (expression.kind === 'random-item') {
-    const source = readExpression(expression.source, memory, line, callFunction)
+    const source = readExpression(expression.source, memory, line, callFunction, ownership)
     if (!Array.isArray(source))
       throw new IsmaError(
         'Solo puedo elegir al azar un elemento de una lista.',
@@ -133,7 +150,7 @@ function readExpression(
     return source[Math.floor(Math.random() * source.length)]
   }
   if (expression.kind === 'transform') {
-    const value = readExpression(expression.value, memory, line, callFunction)
+    const value = readExpression(expression.value, memory, line, callFunction, ownership)
     if (expression.operation === 'mayusculas')
       return displayValue(value).toLocaleUpperCase('es')
     if (expression.operation === 'minusculas')
@@ -141,20 +158,20 @@ function readExpression(
     if (expression.operation === 'redondear') {
       if (typeof value !== 'number')
         throw new IsmaError('Solo puedo redondear números.', { line })
-      return Math.round(value)
+      return Math.round(value) === 0 ? 0 : Math.round(value)
     }
-    if (typeof value === 'string') return value.length
+    if (typeof value === 'string') return countTextGraphemes(value)
     if (Array.isArray(value)) return value.length
     if (value !== null && typeof value === 'object')
       return Object.keys(value).length
     return displayValue(value).length
   }
   if (expression.kind === 'to-json') {
-    const value = readExpression(expression.value, memory, line, callFunction)
-    return JSON.stringify(value)
+    const value = readExpression(expression.value, memory, line, callFunction, ownership)
+    return boundedJsonStringify(value)
   }
   if (expression.kind === 'from-json') {
-    const value = readExpression(expression.value, memory, line, callFunction)
+    const value = readExpression(expression.value, memory, line, callFunction, ownership)
     if (typeof value !== 'string') {
       throw new IsmaError('Para leer JSON necesito un texto.', { line })
     }
@@ -162,24 +179,28 @@ function readExpression(
   }
   if (expression.kind === 'list')
     return expression.items.map((item) =>
-      readExpression(item, memory, line, callFunction),
+      readExpression(item, memory, line, callFunction, ownership),
     )
   if (expression.kind === 'object') {
     const value: Record<string, IsmaValue> = Object.create(null) as Record<
       string,
       IsmaValue
     >
-    for (const field of expression.fields)
-      value[field.name] = readExpression(
-        field.value,
-        memory,
-        line,
-        callFunction,
-      )
+    for (const field of expression.fields) {
+      const rawKey = 'key' in field
+        ? readExpression(field.key, memory, line, callFunction, ownership)
+        : field.name
+      if (typeof rawKey !== 'string')
+        throw new IsmaError('La clave de un objeto debe ser texto.', { line })
+      const key = 'key' in field ? normalizeText(rawKey) : rawKey
+      if (Object.hasOwn(value, key))
+        throw new IsmaError('El objeto repite un campo.', { line })
+      value[key] = readExpression(field.value, memory, line, callFunction, ownership)
+    }
     return value
   }
   if (expression.kind === 'count') {
-    const value = readExpression(expression.value, memory, line, callFunction)
+    const value = readExpression(expression.value, memory, line, callFunction, ownership)
     if (expression.target === 'object') {
       if (value === null || Array.isArray(value) || typeof value !== 'object') {
         throw new IsmaError('Solo puedo contar los campos de un objeto.', {
@@ -195,7 +216,7 @@ function readExpression(
     return value.length
   }
   if (expression.kind === 'keys') {
-    const value = readExpression(expression.source, memory, line, callFunction)
+    const value = readExpression(expression.source, memory, line, callFunction, ownership)
     if (value === null || Array.isArray(value) || typeof value !== 'object') {
       throw new IsmaError('Solo puedo obtener los campos de un objeto.', {
         line,
@@ -204,7 +225,7 @@ function readExpression(
     return Object.keys(value)
   }
   if (expression.kind === 'index') {
-    const source = readExpression(expression.source, memory, line, callFunction)
+    const source = readExpression(expression.source, memory, line, callFunction, ownership)
     if (!Array.isArray(source)) {
       throw new IsmaError(
         'Solo puedo obtener un elemento por posición de una lista.',
@@ -224,6 +245,7 @@ function readExpression(
       memory,
       line,
       callFunction,
+      ownership,
     )
     if (
       typeof rawIndex !== 'number' ||
@@ -245,14 +267,14 @@ function readExpression(
   }
   if (expression.kind === 'field') {
     return readField(
-      readExpression(expression.source, memory, line, callFunction),
+      readExpression(expression.source, memory, line, callFunction, ownership),
       expression.field,
       line,
     )
   }
   if (expression.kind === 'calculation') {
-    const left = readExpression(expression.left, memory, line, callFunction)
-    let right = readExpression(expression.right, memory, line, callFunction)
+    const left = readExpression(expression.left, memory, line, callFunction, ownership)
+    let right = readExpression(expression.right, memory, line, callFunction, ownership)
     return calculate(left, expression.operator, right, line)
   }
   if (!memory.has(expression.name)) {
@@ -260,122 +282,21 @@ function readExpression(
   }
   return memory.get(expression.name) as IsmaValue
 }
-function compare(
-  left: IsmaValue,
-  operator: ComparisonOperator,
-  right: IsmaValue,
-  line: number,
-): boolean {
-  if (operator === 'esta-vacio' || operator === 'no-esta-vacio') {
-    let empty = false
-    if (left === null) empty = true
-    else if (typeof left === 'string') empty = left.trim().length === 0
-    else if (Array.isArray(left)) empty = left.length === 0
-    else if (typeof left === 'object') empty = Object.keys(left).length === 0
-    return operator === 'esta-vacio' ? empty : !empty
-  }
-  if (operator === 'empieza-por' || operator === 'termina-en') {
-    if (typeof left !== 'string' || typeof right !== 'string') {
-      throw new IsmaError(
-        'Para comprobar cómo empieza o termina un texto necesito dos textos.',
-        { line },
-      )
-    }
-    const a = normalizeText(left)
-    const b = normalizeText(right)
-    return operator === 'empieza-por' ? a.startsWith(b) : a.endsWith(b)
-  }
-  if (operator === 'tiene-campo' || operator === 'no-tiene-campo') {
-    if (left === null || Array.isArray(left) || typeof left !== 'object') {
-      throw new IsmaError('Solo un objeto puede tener campos.', { line })
-    }
-    if (typeof right !== 'string') {
-      throw new IsmaError('El nombre del campo debe ser un texto.', { line })
-    }
-    let target = normalizeText(right)
-    const hasField = Object.keys(left).some(
-      (key) => normalizeText(key) === target,
-    )
-    return operator === 'tiene-campo' ? hasField : !hasField
-  }
-  if (operator === 'contiene' || operator === 'no-contiene') {
-    if (Array.isArray(left)) {
-      const contains = left.some((value) => valuesEqual(value, right))
-      return operator === 'contiene' ? contains : !contains
-    }
-    if (typeof left === 'string') {
-      if (typeof right !== 'string') {
-        throw new IsmaError(
-          'Para comprobar si un texto contiene otro necesito texto.',
-          { line },
-        )
-      }
-      const contains = normalizeText(left).includes(normalizeText(right))
-      return operator === 'contiene' ? contains : !contains
-    }
-    throw new IsmaError(
-      'Solo una lista o un texto pueden contener elementos.',
-      { line },
-    )
-  }
-  if (['mayor', 'menor', 'mayor-o-igual', 'menor-o-igual'].includes(operator)) {
-    if (typeof left !== 'number' || typeof right !== 'number') {
-      throw new IsmaError('Para comparar tamaños necesito dos números.', {
-        line,
-      })
-    }
-    if (operator === 'mayor') return left > right
-    if (operator === 'menor') return left < right
-    if (operator === 'mayor-o-igual') return left >= right
-    return left <= right
-  }
-  const equal = valuesEqual(left, right)
-  return operator === 'igual' ? equal : !equal
-}
-function resolveBracedToken(
-  token: string,
-  memory: ReadonlyMap<string, IsmaValue>,
-  line: number,
-  strict = true,
-): string | null {
-  let trimmed = token.trim()
-  const dotMatch = trimmed.match(/^([^.]+)\.([^.]+)$/)
-  if (dotMatch) {
-    const objName = normalizeMemoryName(dotMatch[1])
-    if (!memory.has(objName)) {
-      if (!strict) return null
-      throw new IsmaError(`Todavía no has guardado '${objName}'.`, { line })
-    }
-    return displayValue(
-      readField(memory.get(objName) as IsmaValue, dotMatch[2].trim(), line),
-    )
-  }
-  const fieldMatch = normalizeText(trimmed).match(/^el campo (.+) de (.+)$/)
-  if (fieldMatch) {
-    let name = normalizeMemoryName(fieldMatch[2])
-    if (!memory.has(name)) {
-      if (!strict) return null
-      throw new IsmaError(`Todavía no has guardado '${name}'.`, { line })
-    }
-    return displayValue(
-      readField(memory.get(name) as IsmaValue, fieldMatch[1], line),
-    )
-  }
-  const exact = normalizeMemoryName(trimmed)
-  if (memory.has(exact)) return displayValue(memory.get(exact) as IsmaValue)
-  if (!strict) return null
-  throw new IsmaError(`Todavía no has guardado '${exact}'.`, { line })
-}
 function interpolateBraces(
   text: string,
   memory: ReadonlyMap<string, IsmaValue>,
   line: number,
   strict = true,
 ): string {
-  if (!text.includes('{')) return text
-  return text.replace(/\{([^{}]+)\}/g, (full, inner: string) => {
-    const resolved = resolveBracedToken(inner, memory, line, strict)
-    return resolved === null ? full : resolved
+  let length = text.length
+  if (length > MAX_STRING_LENGTH) throw new IsmaSandboxError('El texto supera el límite seguro.', { line })
+  return text.replace(/\\[\\{}]|\{([^{}]+)\}/g, (full, inner: string | undefined) => {
+    const replacement = inner === undefined
+      ? (full === '\\\\' ? full : full.slice(1))
+      : (resolveBracedToken(inner, memory, line, strict) ?? full)
+    length += replacement.length - full.length
+    if (length > MAX_STRING_LENGTH) throw new IsmaSandboxError('El texto supera el límite seguro.', { line })
+    return replacement
   })
 }
 function interpolateWebElement(
@@ -384,13 +305,18 @@ function interpolateWebElement(
   line: number,
   reactiveVars: ReadonlySet<string> = new Set(),
 ): WebElementSpec {
-  const resolve = (text: string) =>
-    text.replace(/\{([^{}]+)\}/g, (full, inner: string) => {
+  const resolve = (text: string) => {
+    let length = text.length
+    if (length > MAX_STRING_LENGTH) throw new IsmaSandboxError('El texto web supera el límite seguro.', { line })
+    return text.replace(/\{([^{}]+)\}/g, (full, inner: string) => {
       const key = normalizeMemoryName(inner.trim())
       if (reactiveVars.has(key)) return full
-      const resolved = resolveBracedToken(inner, memory, line, false)
-      return resolved === null ? full : resolved
+      const replacement = resolveBracedToken(inner, memory, line, false) ?? full
+      length += replacement.length - full.length
+      if (length > MAX_STRING_LENGTH) throw new IsmaSandboxError('El texto web supera el límite seguro.', { line })
+      return replacement
     })
+  }
   if (element.kind === 'hero') {
     return {
       ...element,
@@ -432,6 +358,37 @@ function interpolateWebElement(
   return element
 }
 
+type WebElementTemplate = {
+  element: WebElementSpec
+  memory: ReadonlyMap<string, IsmaValue>
+  line: number
+}
+
+// copiamos solo las variables que usa la plantilla; duplicar toda la memoria
+// por cada elemento de la página salía caro.
+function captureWebMemory(element: WebElementSpec, memory: ReadonlyMap<string, IsmaValue>): ReadonlyMap<string, IsmaValue> {
+  const captured = new Map<string, IsmaValue>()
+  const pending: unknown[] = [element]
+  while (pending.length) {
+    const value = pending.pop()
+    if (typeof value === 'string') {
+      for (const match of value.matchAll(/\{([^{}]+)\}/g)) {
+        const token = match[1].trim()
+        const field = token.match(/^el\s+campo\s+(.+)\s+de\s+(.+)$/i)
+        const path = field ? field[2] : token
+        const reference = path.split('.')[0].trim()
+        const name = normalizeMemoryName(reference)
+        if (memory.has(name)) captured.set(name, memory.get(name) as IsmaValue)
+      }
+    } else if (Array.isArray(value)) {
+      for (const child of value) pending.push(child)
+    } else if (value && typeof value === 'object') {
+      for (const child of Object.values(value)) pending.push(child)
+    }
+  }
+  return captured
+}
+
 function expandWebElements(
   elements: WebElementSpec[],
   components: ReadonlyMap<string, WebComponentDef>,
@@ -439,12 +396,15 @@ function expandWebElements(
   line: number,
   reactiveVars: ReadonlySet<string>,
   depth = 0,
+  budget = { count: 0 },
+  templates?: WebElementTemplate[],
 ): WebElementSpec[] {
   if (depth > 20) {
-    throw new IsmaError('Demasiados componentes web anidados.', { line })
+    throw new IsmaSandboxError('Demasiados componentes web anidados.', { line })
   }
   const expanded: WebElementSpec[] = []
   for (const el of elements) {
+    if (++budget.count > 2000) throw new IsmaSandboxError('La página supera el límite seguro de elementos web.', { line })
     if (el.kind === 'component-use') {
       const def = components.get(el.name)
       if (!def) {
@@ -463,21 +423,44 @@ function expandWebElements(
           : resolvedArg
         localMemory.set(param, numVal)
       })
-      expanded.push(
-        ...expandWebElements(
-          def.elements,
-          components,
-          localMemory,
-          line,
-          reactiveVars,
-          depth + 1,
-        ),
+      const children = expandWebElements(
+        def.elements, components, localMemory, line, reactiveVars, depth + 1, budget, templates,
       )
+      for (const child of children) expanded.push(child)
     } else {
-      expanded.push(interpolateWebElement(el, memory, line, reactiveVars))
+      if (templates) {
+        templates.push({ element: el, memory: captureWebMemory(el, memory), line })
+        expanded.push(el)
+      } else {
+        expanded.push(interpolateWebElement(el, memory, line, reactiveVars))
+      }
     }
   }
   return expanded
+}
+
+const MAX_WEB_TEXT_CHARS = 4_000_000
+function renderWebTemplates(templates: WebElementTemplate[]): WebElementSpec[] {
+  const reactiveVars = collectReactiveVars(templates.map((entry) => entry.element))
+  const rendered: WebElementSpec[] = []
+  let chars = 0
+  for (const entry of templates) {
+    const element = interpolateWebElement(entry.element, entry.memory, entry.line, reactiveVars)
+    const pending: unknown[] = [element]
+    while (pending.length) {
+      const value = pending.pop()
+      if (typeof value === 'string') {
+        chars += value.length
+        if (chars > MAX_WEB_TEXT_CHARS) throw new IsmaSandboxError('La página supera el límite seguro de texto.', { line: entry.line })
+      } else if (Array.isArray(value)) {
+        for (const child of value) pending.push(child)
+      } else if (value && typeof value === 'object') {
+        for (const child of Object.values(value)) pending.push(child)
+      }
+    }
+    rendered.push(element)
+  }
+  return rendered
 }
 
 function collectReactiveVars(elements: WebElementSpec[]): Set<string> {
@@ -512,199 +495,124 @@ function renderText(
   memory: ReadonlyMap<string, IsmaValue>,
   line: number,
 ): string {
-  const unquoted =
-    (text.startsWith('"') && text.endsWith('"')) ||
-    (text.startsWith('“') && text.endsWith('”'))
-      ? text.slice(1, -1)
-      : text
+  return renderTextWithMemory(text, memory, line)
+}
 
-  if (unquoted.includes('{')) {
-    return interpolateBraces(unquoted, memory, line, true)
-  }
+// una sesión trabaja sobre copias y solo confirma los cambios si termina bien.
+type RuntimeSessionState = {
+  memory: Map<string, IsmaValue>
+  constants: Set<string>
+  invariants: Array<{ condition: ConditionNode; description: string; line: number }>
+  schemas: Map<string, SchemaFieldSpec[]>
+  webComponents: Map<string, WebComponentDef>
+  webElementCount: number
+  eventListeners: Map<string, Array<{ payloadName?: string; body: Instruction[] }>>
+  functions: Map<string, IsmaFunction>
+  tables: Map<string, IsmaRecord[]>
+  artifacts: IsmaArtifact[]
+  activeWebPage: WebPageArtifact | null
+  activeWebTemplates: WebElementTemplate[]
+}
 
-  const exactName = normalizeMemoryName(unquoted)
-  if (memory.has(exactName))
-    return displayValue(memory.get(exactName) as IsmaValue)
-
-  const fieldMatch = normalizeText(unquoted).match(/^el campo (.+) de (.+)$/)
-  if (fieldMatch) {
-    const name = normalizeMemoryName(fieldMatch[2])
-    if (!memory.has(name))
-      throw new IsmaError(`Todavía no has guardado '${name}'.`, { line })
-    return displayValue(
-      readField(memory.get(name) as IsmaValue, fieldMatch[1], line),
-    )
-  }
-
-  const keysMatch = normalizeText(unquoted).match(/^los campos de (.+)$/)
-  if (keysMatch) {
-    let name = normalizeMemoryName(keysMatch[1])
-    if (!memory.has(name))
-      throw new IsmaError(`Todavía no has guardado '${name}'.`, { line })
-    const value = memory.get(name) as IsmaValue
-    if (value === null || Array.isArray(value) || typeof value !== 'object') {
-      throw new IsmaError(`'${name}' no es un objeto con campos.`, { line })
-    }
-    return displayValue(Object.keys(value))
-  }
-
-  const fieldCountMatch = normalizeText(unquoted).match(
-    /^(?:cuant(?:os|as) campos hay en|(?:la |el )?(?:cantidad|numero) de campos (?:de|en)) (.+)$/,
-  )
-  if (fieldCountMatch) {
-    const name = normalizeMemoryName(fieldCountMatch[1])
-    if (!memory.has(name))
-      throw new IsmaError(`Todavía no has guardado '${name}'.`, { line })
-    const value = memory.get(name) as IsmaValue
-    if (value === null || Array.isArray(value) || typeof value !== 'object') {
-      throw new IsmaError(`'${name}' no es un objeto con campos.`, { line })
-    }
-    return String(Object.keys(value).length)
-  }
-
-  const firstItemMatch = normalizeText(unquoted).match(
-    /^(?:el )?primer(?:o)?(?: elemento)? de (.+)$/,
-  )
-  if (firstItemMatch) {
-    const name = normalizeMemoryName(firstItemMatch[1])
-    if (!memory.has(name))
-      throw new IsmaError(`Todavía no has guardado '${name}'.`, { line })
-    let value = memory.get(name) as IsmaValue
-    if (!Array.isArray(value))
-      throw new IsmaError(`'${name}' no es una lista.`, { line })
-    if (value.length === 0)
-      throw new IsmaError(
-        'La lista está vacía y no tiene elementos para leer.',
-        { line },
+export function createRuntimeSession(options: RuntimeOptions = {}): {
+  execute: (program: Program) => ExecutionResult
+} {
+  if (options.engine === 'jit' && options.strictEngine)
+    throw new IsmaError('El motor JIT no está disponible para sesiones persistentes.')
+  let state: RuntimeSessionState | undefined
+  return {
+    execute(program) {
+      const result = withFormatTimeLimit(options.maxTimeMs, () =>
+        executeProgramInner(program, { ...options, engine: 'interpreter' }, state, (next) => { state = next }),
       )
-    return displayValue(value[0])
+      return result
+    },
   }
-
-  const lastItemMatch = normalizeText(unquoted).match(
-    /^(?:el )?ultimo(?: elemento)? de (.+)$/,
-  )
-  if (lastItemMatch) {
-    const name = normalizeMemoryName(lastItemMatch[1])
-    if (!memory.has(name))
-      throw new IsmaError(`Todavía no has guardado '${name}'.`, { line })
-    const value = memory.get(name) as IsmaValue
-    if (!Array.isArray(value))
-      throw new IsmaError(`'${name}' no es una lista.`, { line })
-    if (value.length === 0)
-      throw new IsmaError(
-        'La lista está vacía y no tiene elementos para leer.',
-        { line },
-      )
-    return displayValue(value[value.length - 1])
-  }
-
-  let indexItemMatch = normalizeText(unquoted).match(
-    /^el elemento (.+?) de (.+)$/,
-  )
-  if (indexItemMatch) {
-    const positionSource = indexItemMatch[1].trim()
-    const name = normalizeMemoryName(indexItemMatch[2])
-    if (!memory.has(name))
-      throw new IsmaError(`Todavía no has guardado '${name}'.`, { line })
-    let value = memory.get(name) as IsmaValue
-    if (!Array.isArray(value))
-      throw new IsmaError(`'${name}' no es una lista.`, { line })
-    if (value.length === 0)
-      throw new IsmaError(
-        'La lista está vacía y no tiene elementos para leer.',
-        { line },
-      )
-    let rawIndex: IsmaValue
-    if (/^-?\d+(?:[.,]\d+)?$/.test(positionSource)) {
-      rawIndex = Number(positionSource.replace(',', '.'))
-    } else {
-      let explicitRef = positionSource.match(
-        /^(?:el valor de|lo guardado como) (.+)$/,
-      )
-      const positionName = normalizeMemoryName(
-        explicitRef ? explicitRef[1] : positionSource,
-      )
-      if (!memory.has(positionName))
-        throw new IsmaError(`Todavía no has guardado '${positionName}'.`, {
-          line,
-        })
-      rawIndex = memory.get(positionName) as IsmaValue
-    }
-    if (
-      typeof rawIndex !== 'number' ||
-      !Number.isInteger(rawIndex) ||
-      rawIndex < 1
-    ) {
-      throw new IsmaError(
-        'La posición de un elemento debe ser un número entero a partir de 1.',
-        { line },
-      )
-    }
-    if (rawIndex > value.length) {
-      throw new IsmaError(
-        `La lista solo tiene ${value.length} ${value.length === 1 ? 'elemento' : 'elementos'}; no existe la posición ${rawIndex}.`,
-        { line },
-      )
-    }
-    return displayValue(value[rawIndex - 1])
-  }
-
-  const countMatch = normalizeText(unquoted).match(
-    /^(?:cuant(?:os|as) (?:elementos|cosas) hay en|(?:la |el )?(?:cantidad|numero) de elementos? (?:de|en)) (.+)$/,
-  )
-  if (countMatch) {
-    const name = normalizeMemoryName(countMatch[1])
-    if (!memory.has(name))
-      throw new IsmaError(`Todavía no has guardado '${name}'.`, { line })
-    const value = memory.get(name) as IsmaValue
-    if (!Array.isArray(value))
-      throw new IsmaError(`'${name}' no es una lista.`, { line })
-    return String(value.length)
-  }
-
-  const marker = /(?:lo que guardaste como|el valor de)\s+([\p{L}\p{N}_ -]+)$/iu
-  const match = unquoted.match(marker)
-  if (!match) return unquoted
-  let name = normalizeMemoryName(match[1])
-  if (!memory.has(name))
-    throw new IsmaError(`Todavía no has guardado '${name}'.`, { line })
-  return `${unquoted.slice(0, match.index)}${displayValue(memory.get(name) as IsmaValue)}`.trimEnd()
 }
 
 export function executeProgram(
   program: Program,
   options: RuntimeOptions = {},
 ): ExecutionResult {
-  if (!options.trace && options.engine !== 'interpreter') {
+  return withFormatTimeLimit(options.maxTimeMs, () => executeProgramInner(program, options))
+}
+
+function executeProgramInner(
+  program: Program,
+  options: RuntimeOptions,
+  session?: RuntimeSessionState,
+  commit?: (state: RuntimeSessionState) => void,
+): ExecutionResult {
+  if (!commit && !options.trace && options.engine !== 'interpreter') {
     const jitResult = executeProgramJit(program, options)
     if (jitResult) return jitResult
   }
+  if (options.engine === 'jit' && options.strictEngine)
+    throw new IsmaError(options.trace
+      ? 'El motor JIT no está disponible con trazado; usa el intérprete.'
+      : 'El motor JIT no está disponible para este programa o entorno.')
 
-  const memory = new Map<string, IsmaValue>(options.initialMemory)
+  const memory = new Map<string, IsmaValue>(session?.memory ?? options.initialMemory)
   const hasTrace = Boolean(options.trace)
+  const maxTraceEvents = options.maxTraceEvents ?? MAX_TRACE_EVENTS
+  if (!Number.isSafeInteger(maxTraceEvents) || maxTraceEvents < 1 || maxTraceEvents > MAX_TRACE_EVENTS)
+    throw new IsmaError(`El límite de traza debe ser un entero entre 1 y ${MAX_TRACE_EVENTS}.`)
+  type TraceMemoryBefore = { existed: boolean; value: IsmaValue | undefined }
+  const traceFrames: Array<Map<string, TraceMemoryBefore>> = []
+  const rememberMemoryBeforeWrite = (name: string): void => {
+    if (!hasTrace || traceFrames.length === 0) return
+    const existed = memory.has(name)
+    const value = memory.get(name)
+    for (const frame of traceFrames)
+      if (!frame.has(name)) frame.set(name, { existed, value })
+  }
+  const writeMemory = (name: string, value: IsmaValue): void => {
+    rememberMemoryBeforeWrite(name)
+    memory.set(name, value)
+  }
+  const deleteMemory = (name: string): void => {
+    rememberMemoryBeforeWrite(name)
+    memory.delete(name)
+  }
+  // las escrituras ya guardaron el estado anterior; al restaurar no contamos
+  // la reversión como otra tanda de cambios.
+  const restoreMemory = (snapshot: ReadonlyMap<string, IsmaValue>): void => {
+    memory.clear()
+    for (const [name, value] of snapshot) memory.set(name, value)
+  }
   let outputChars = 0
-  const constants = new Set<string>()
-  const invariants: Array<{
-    condition: ConditionNode
-    description: string
-    line: number
-  }> = []
-  let schemas = new Map<string, SchemaFieldSpec[]>()
-  const webComponents = new Map<string, WebComponentDef>()
-  const eventListeners = new Map<
-    string,
-    Array<{ payloadName?: string; body: Instruction[] }>
-  >()
-  const tests: TestCaseResult[] = []
-  const functions = new Map(
-    program.functions.map((definition) => [definition.name, definition]),
+  const constants = new Set(session?.constants)
+  const invariants = [...(session?.invariants ?? [])]
+  let schemas = new Map(session?.schemas)
+  const webComponents = new Map(session?.webComponents)
+  const webElementBudget = { count: session?.webElementCount ?? 0 }
+  const eventListeners = new Map(
+    [...(session?.eventListeners ?? [])].map(([name, listeners]) => [name, [...listeners]]),
   )
-  const tables = new Map<string, IsmaRecord[]>()
-  const artifacts: IsmaArtifact[] = []
-  let activeWebPage: WebPageArtifact | null = null
+  const tests: TestCaseResult[] = []
+  const functions = new Map(session?.functions)
+  for (const definition of program.functions) {
+    const previous = functions.get(definition.name)
+    if (commit && previous && previous.parameters.length !== definition.parameters.length) {
+      throw new IsmaError(`No se puede cambiar la cantidad de argumentos de la tarea '${definition.name}' en una sesión.`, { line: definition.line })
+    }
+    functions.set(definition.name, definition)
+  }
+  const tables = new Map(
+    [...(session?.tables ?? [])].map(([name, rows]) => [name, [...rows]]),
+  )
+  const artifacts: IsmaArtifact[] = (session?.artifacts ?? []).map((artifact) =>
+    artifact.kind === 'web' ? { ...artifact, elements: [...artifact.elements] } : artifact,
+  )
+  const activeIndex = session?.activeWebPage ? session.artifacts.indexOf(session.activeWebPage) : -1
+  let activeWebPage: WebPageArtifact | null = activeIndex >= 0 ? artifacts[activeIndex] as WebPageArtifact : null
+  let activeWebTemplates: WebElementTemplate[] = [...(session?.activeWebTemplates ?? [])]
   const output: string[] = []
   const write = options.write ?? (() => undefined)
   let callDepth = 0
+  const testMemorySnapshots: Array<Map<string, IsmaValue>> = []
+  let webSnapshotTaken = false
+  const ownership: ArrayOwnership = { owned: new WeakSet(), shared: new WeakSet(), readOnlyDepth: 0 }
   let traceCount = 0
   let traceStopped = false
   let stepsExecuted = 0
@@ -721,42 +629,115 @@ export function executeProgram(
     }
   }
 
+  let checkingInvariants = false
   const checkInvariants = (line: number): void => {
-    for (const inv of invariants) {
-      if (!evaluateCondition(inv.condition, line)) {
-        throw new IsmaError(`Se rompió la garantía '${inv.description}'.`, {
-          line,
-          hint: `Esta regla se definió en la línea ${inv.line} con 'Asegura que ${inv.description}'.`,
-        })
+    // una garantía puede llamar a una tarea; este flag evita que la misma
+    // comprobación vuelva a entrar en bucle.
+    if (checkingInvariants) return
+    checkingInvariants = true
+    ownership.readOnlyDepth++
+    try {
+      for (const inv of invariants) {
+        if (!evaluateCondition(inv.condition, line)) {
+          throw new IsmaError(`Se rompió la garantía '${inv.description}'.`, {
+            line,
+            hint: `Esta regla se definió en la línea ${inv.line} con 'Asegura que ${inv.description}'.`,
+          })
+        }
       }
+    } finally {
+      ownership.readOnlyDepth--
+      checkingInvariants = false
     }
   }
 
+  const setMemory = (name: string, value: IsmaValue, line: number, constant = false): void => {
+    if (checkingInvariants)
+      throw new IsmaError('Una tarea usada por una garantía no puede modificar la memoria durante su comprobación.', { line })
+    guardConstant(name, line)
+    const existed = memory.has(name)
+    const previous = memory.get(name)
+    const wasConstant = constants.has(name)
+    writeMemory(name, value)
+    if (constant) constants.add(name)
+    try {
+      checkInvariants(line)
+    } catch (error) {
+      if (existed) writeMemory(name, previous as IsmaValue)
+      else deleteMemory(name)
+      if (!wasConstant) constants.delete(name)
+      throw error
+    }
+    // las listas que guardamos son propias; los alias detectados al leer siguen
+    // como compartidos y no se mutan en sitio.
+    if (Array.isArray(value)) ownership.owned.add(value)
+  }
+
+  // al salir restauramos la variable temporal; guardamos la memoria completa
+  // por si esa restauración deja alguna garantía incumplida.
+  type ScopeSnapshot = { memory: Map<string, IsmaValue>; constants: Set<string>; invariants: typeof invariants }
+  const scopeSnapshots: ScopeSnapshot[] = []
+  const beginScopedBinding = (): ScopeSnapshot => {
+    const snapshot: ScopeSnapshot = { memory: new Map(memory), constants: new Set(constants), invariants: [...invariants] }
+    scopeSnapshots.push(snapshot)
+    return snapshot
+  }
+  type SavedBinding = { name: string; existed: boolean; value: IsmaValue | undefined }
+  const finishScopedBindings = (snapshot: ScopeSnapshot, bindings: SavedBinding[], line: number): void => {
+    scopeSnapshots.pop()
+    for (const binding of bindings) {
+      if (binding.existed) writeMemory(binding.name, binding.value as IsmaValue)
+      else deleteMemory(binding.name)
+    }
+    try { checkInvariants(line) }
+    catch (error) {
+      restoreMemory(snapshot.memory)
+      constants.clear()
+      for (const key of snapshot.constants) constants.add(key)
+      invariants.length = 0
+      invariants.push(...snapshot.invariants)
+      throw error
+    }
+  }
+
+  const finishScopedBinding = (snapshot: ScopeSnapshot, name: string, existed: boolean, value: IsmaValue | undefined, line: number): void =>
+    finishScopedBindings(snapshot, [{ name, existed, value }], line)
+
   const emitTrace = (event: TraceEvent): void => {
     if (!options.trace || traceStopped) return
-    if (traceCount >= MAX_TRACE_EVENTS) {
+    if (traceCount >= maxTraceEvents) {
       traceStopped = true
-      options.trace({ kind: 'trace-limit', limit: MAX_TRACE_EVENTS })
+      options.trace({ kind: 'trace-limit', limit: maxTraceEvents })
       return
     }
     traceCount += 1
     options.trace(event)
   }
 
+  const appendOutput = (text: string, line: number): void => {
+    if (output.length >= MAX_OUTPUT_LINES)
+      throw new IsmaSandboxError(`La salida superó el límite seguro de ${MAX_OUTPUT_LINES} líneas.`, { line })
+    if (outputChars + text.length > MAX_OUTPUT_CHARS)
+      throw new IsmaSandboxError(`La salida superó el límite seguro de ${MAX_OUTPUT_CHARS} caracteres.`, { line })
+    outputChars += text.length
+    output.push(text)
+    write(text)
+    if (hasTrace) emitTrace({ kind: 'output', text, line, callDepth })
+  }
+
   const memoryChanges = (
-    before: ReadonlyMap<string, IsmaValue>,
+    before: ReadonlyMap<string, TraceMemoryBefore>,
   ): TraceMemoryChange[] => {
-    let names = new Set([...before.keys(), ...memory.keys()])
     const changes: TraceMemoryChange[] = []
-    for (const name of names) {
-      let existedBefore = before.has(name)
-      let existsAfter = memory.has(name)
-      const valueBefore = before.get(name)
+    for (const [name, previous] of before) {
+      const existedBefore = previous.existed
+      const existsAfter = memory.has(name)
+      const valueBefore = previous.value
       const valueAfter = memory.get(name)
       if (
         existedBefore === existsAfter &&
         (!existedBefore ||
-          valuesEqual(valueBefore as IsmaValue, valueAfter as IsmaValue))
+          valuesEqual(valueBefore as IsmaValue, valueAfter as IsmaValue, true))
       )
         continue
       changes.push({
@@ -787,36 +768,16 @@ export function executeProgram(
     let definition = functions.get(name)
     if (!definition)
       throw new IsmaError(`No existe la tarea '${name}'.`, { line })
+    if (argumentsList.length !== definition.parameters.length)
+      throw new IsmaError(`La tarea '${name}' necesita ${definition.parameters.length} argumento${definition.parameters.length === 1 ? '' : 's'}, pero recibió ${argumentsList.length}.`, { line })
     if (callDepth >= 100) {
-      throw new IsmaError(
+      throw new IsmaSandboxError(
         'Se alcanzó el límite seguro de 100 llamadas de tareas anidadas.',
         { line },
       )
     }
 
-    let localNames = new Set<string>(definition.parameters)
-    const collectFnStores = (list: Instruction[]): void => {
-      for (const item of list) {
-        if (item.kind === 'store' && !memory.has(item.name))
-          localNames.add(item.name)
-        else if (item.kind === 'condition') {
-          collectFnStores(item.body)
-          collectFnStores(item.otherwise)
-        } else if (
-          item.kind === 'repeat' ||
-          item.kind === 'while' ||
-          item.kind === 'for-each' ||
-          item.kind === 'range-loop'
-        ) {
-          collectFnStores(item.body)
-        }
-      }
-    }
-    if (callDepth === 0) {
-    } else {
-      collectFnStores(definition.body)
-    }
-    // guardamos las variables tocadas en este frame para restaurarlas al salir
+    // guardamos aquí las variables tocadas para restaurarlas al salir del marco.
     let frameSavedNames = new Set<string>(definition.parameters)
     let addAllStores = (list: Instruction[]): void => {
       for (const item of list) {
@@ -831,6 +792,13 @@ export function executeProgram(
           item.kind === 'range-loop'
         ) {
           addAllStores(item.body)
+        } else if (item.kind === 'try-catch') {
+          addAllStores(item.body)
+          addAllStores(item.handler)
+        } else if (item.kind === 'match') {
+          for (const branch of item.cases) addAllStores(branch.body)
+        } else if (item.kind === 'event-listen' || item.kind === 'timer' || item.kind === 'test-block') {
+          addAllStores(item.body)
         }
       }
     }
@@ -840,18 +808,15 @@ export function executeProgram(
       existed: memory.has(parameter),
       value: memory.get(parameter),
     }))
-    definition.parameters.forEach((parameter, index) =>
-      memory.set(parameter, argumentsList[index]),
-    )
+    const previousConstants = new Set(constants)
+    const scopeSnapshot = beginScopedBinding()
     callDepth += 1
-    emitTrace({
-      kind: 'task-start',
-      name,
-      arguments: argumentsList,
-      line,
-      callDepth,
-    })
     try {
+      definition.parameters.forEach((parameter, index) =>
+        writeMemory(parameter, argumentsList[index]),
+      )
+      checkInvariants(line)
+      emitTrace({ kind: 'task-start', name, arguments: argumentsList, line, callDepth })
       const result = executeMany(definition.body)
       if (requireResult && result === undefined) {
         throw new IsmaError(
@@ -866,22 +831,27 @@ export function executeProgram(
       return result
     } finally {
       callDepth -= 1
-      for (const previous of previousValues) {
-        if (previous.existed)
-          memory.set(previous.parameter, previous.value as IsmaValue)
-        else memory.delete(previous.parameter)
-      }
+      constants.clear()
+      for (const name of previousConstants) constants.add(name)
+      finishScopedBindings(scopeSnapshot, previousValues.map(previous => ({
+        name: previous.parameter, existed: previous.existed, value: previous.value,
+      })), line)
     }
   }
 
   const evaluate = (expression: Expression, line: number): IsmaValue =>
-    readExpression(expression, memory, line, callFunction)
+    readExpression(expression, memory, line, callFunction, ownership)
 
   let evaluateCondition = (condition: ConditionNode, line: number): boolean => {
     if (condition.kind === 'compare') {
       const left = evaluate(condition.left, line)
       let right = evaluate(condition.right, line)
-      return compare(left, condition.operator, right, line)
+      return compareValues(left, condition.operator, right, line)
+    }
+    if (condition.kind === 'between') {
+      const value = evaluate(condition.value, line)
+      return compareValues(value, 'mayor-o-igual', evaluate(condition.min, line), line) &&
+        compareValues(value, 'menor-o-igual', evaluate(condition.max, line), line)
     }
     if (condition.kind === 'truthy') {
       const value = evaluate(condition.value, line)
@@ -908,29 +878,20 @@ export function executeProgram(
   const executeInstruction = (
     instruction: Instruction,
   ): IsmaValue | undefined => {
+    // las tareas que comprueban garantías pueden calcular y usar parámetros
+    // temporales, pero no cambiar el estado ni producir efectos visibles.
+    if (checkingInvariants && (
+      instruction.kind === 'print' || instruction.kind === 'file-write' ||
+      instruction.kind === 'event-listen' || instruction.kind === 'event-emit' ||
+      instruction.kind === 'table-create' || instruction.kind === 'table-insert' ||
+      instruction.kind === 'schema-define' || instruction.kind === 'web-component-define' ||
+      instruction.kind === 'web-create' || instruction.kind === 'web-add' ||
+      instruction.kind === 'game-create' || instruction.kind === 'chart-create' ||
+      instruction.kind === 'test-block'
+    )) throw new IsmaError('Una tarea usada por una garantía no puede producir efectos durante su comprobación.', { line: instruction.line })
     if (instruction.kind === 'print') {
       const text = renderText(instruction.text, memory, instruction.line)
-      if (output.length >= MAX_OUTPUT_LINES) {
-        throw new IsmaSandboxError(
-          `La salida superó el límite seguro de ${MAX_OUTPUT_LINES} líneas.`,
-          {
-            line: instruction.line,
-          },
-        )
-      }
-      outputChars += text.length
-      if (outputChars > MAX_OUTPUT_CHARS) {
-        throw new IsmaSandboxError(
-          `La salida superó el límite seguro de ${MAX_OUTPUT_CHARS} caracteres.`,
-          {
-            line: instruction.line,
-          },
-        )
-      }
-      output.push(text)
-      write(text)
-      if (hasTrace)
-        emitTrace({ kind: 'output', text, line: instruction.line, callDepth })
+      appendOutput(text, instruction.line)
       return undefined
     }
     if (instruction.kind === 'return')
@@ -944,16 +905,16 @@ export function executeProgram(
     }
     if (instruction.kind === 'store') {
       guardConstant(instruction.name, instruction.line)
-      memory.set(
-        instruction.name,
-        evaluate(instruction.value, instruction.line),
-      )
-      if (instruction.constant) constants.add(instruction.name)
-      checkInvariants(instruction.line)
+      setMemory(instruction.name, evaluate(instruction.value, instruction.line), instruction.line, instruction.constant)
       return undefined
     }
     if (instruction.kind === 'invariant') {
-      if (!evaluateCondition(instruction.condition, instruction.line)) {
+      if (checkingInvariants) throw new IsmaError('Una tarea usada por una garantía no puede añadir garantías durante su comprobación.', { line: instruction.line })
+      let valid: boolean
+      checkingInvariants = true
+      try { valid = evaluateCondition(instruction.condition, instruction.line) }
+      finally { checkingInvariants = false }
+      if (!valid) {
         throw new IsmaError(
           `La garantía '${instruction.description}' ya no se cumple en este punto.`,
           {
@@ -996,20 +957,17 @@ export function executeProgram(
         let errMessage =
           err instanceof IsmaError
             ? err.message
-            : err instanceof Error
-              ? err.message
-              : String(err)
+            : 'Ha ocurrido un error interno.'
         const errorVar = instruction.errorName
         const hadPrev = errorVar ? memory.has(errorVar) : false
         const prevVal = errorVar ? memory.get(errorVar) : undefined
-        if (errorVar) memory.set(errorVar, errMessage)
+        const scopeSnapshot = errorVar ? beginScopedBinding() : undefined
         try {
+          if (errorVar) setMemory(errorVar, errMessage, instruction.line)
           return executeMany(instruction.handler)
         } finally {
-          if (errorVar) {
-            if (hadPrev) memory.set(errorVar, prevVal as IsmaValue)
-            else memory.delete(errorVar)
-          }
+          if (errorVar && scopeSnapshot)
+            finishScopedBinding(scopeSnapshot, errorVar, hadPrev, prevVal, instruction.line)
         }
       }
     }
@@ -1017,6 +975,15 @@ export function executeProgram(
       const memSnapshot = new Map(memory)
       const constSnapshot = new Set(constants)
       const invSnapshot = [...invariants]
+      const tableSnapshot = new Map([...tables].map(([name, rows]) => [name, rows.map((row) => cloneRecord(row))]))
+      const schemaSnapshot = new Map(schemas)
+      const componentSnapshot = new Map(webComponents)
+      const listenerSnapshot = new Map([...eventListeners].map(([name, listeners]) => [name, [...listeners]]))
+      const artifactSnapshot = artifacts.map((artifact) => artifact.kind === 'web' ? { ...artifact, elements: [...artifact.elements] } : artifact)
+      const activePageIndex = activeWebPage ? artifacts.indexOf(activeWebPage) : -1
+      const webCountSnapshot = webElementBudget.count
+      const webTemplateSnapshot = [...activeWebTemplates]
+      testMemorySnapshots.push(memSnapshot)
       try {
         executeMany(instruction.body)
         tests.push({
@@ -1025,22 +992,13 @@ export function executeProgram(
           line: instruction.line,
         })
         const summary = `[OK] Prueba '${instruction.name}' superada.`
-        output.push(summary)
-        write(summary)
-        emitTrace({
-          kind: 'output',
-          text: summary,
-          line: instruction.line,
-          callDepth,
-        })
+        appendOutput(summary, instruction.line)
       } catch (err) {
         if (err instanceof IsmaSandboxError) throw err
         const msg =
           err instanceof IsmaError
             ? err.message
-            : err instanceof Error
-              ? err.message
-              : String(err)
+            : 'Ha ocurrido un error interno.'
         tests.push({
           name: instruction.name,
           passed: false,
@@ -1048,21 +1006,26 @@ export function executeProgram(
           line: instruction.line,
         })
         const summary = `[FALLO] Prueba '${instruction.name}': ${msg}`
-        output.push(summary)
-        write(summary)
-        emitTrace({
-          kind: 'output',
-          text: summary,
-          line: instruction.line,
-          callDepth,
-        })
+        appendOutput(summary, instruction.line)
       } finally {
-        memory.clear()
-        for (const [k, v] of memSnapshot) memory.set(k, v)
+        restoreMemory(memSnapshot)
         constants.clear()
         for (const c of constSnapshot) constants.add(c)
         invariants.length = 0
         invariants.push(...invSnapshot)
+        tables.clear()
+        for (const [name, rows] of tableSnapshot) tables.set(name, rows)
+        schemas = schemaSnapshot
+        webComponents.clear()
+        for (const [name, component] of componentSnapshot) webComponents.set(name, component)
+        eventListeners.clear()
+        for (const [name, listeners] of listenerSnapshot) eventListeners.set(name, listeners)
+        artifacts.length = 0
+        for (const artifact of artifactSnapshot) artifacts.push(artifact)
+        activeWebPage = activePageIndex >= 0 ? artifactSnapshot[activePageIndex] as WebPageArtifact : null
+        webElementBudget.count = webCountSnapshot
+        activeWebTemplates = webTemplateSnapshot
+        testMemorySnapshots.pop()
       }
       return undefined
     }
@@ -1090,7 +1053,7 @@ export function executeProgram(
             subject <= Math.max(min, max)
         } else if (branch.pattern.kind === 'compare') {
           const target = evaluate(branch.pattern.value, branch.line)
-          matched = compare(
+          matched = compareValues(
             subject,
             branch.pattern.operator,
             target,
@@ -1142,19 +1105,19 @@ export function executeProgram(
         )
       }
       for (const spec of fields) {
-        let matchKey = Object.keys(target).find(
-          (k) => normalizeText(k) === spec.name,
+        const hasField = Object.keys(target).some(
+          (k) => normalizeText(k) === normalizeText(spec.name),
         )
-        if (!matchKey) {
+        if (!hasField) {
           throw new IsmaError(
             `El esquema '${instruction.schemaName}' exige el campo '${spec.name}', pero no existe.`,
             { line: instruction.line },
           )
         }
-        const val = target[matchKey]
+        const val = readField(target, spec.name, instruction.line)
         const typeOk =
           (spec.type === 'texto' && typeof val === 'string') ||
-          (spec.type === 'numero' && typeof val === 'number') ||
+          (spec.type === 'numero' && typeof val === 'number' && Number.isFinite(val)) ||
           (spec.type === 'booleano' && typeof val === 'boolean') ||
           (spec.type === 'lista' && Array.isArray(val)) ||
           (spec.type === 'objeto' &&
@@ -1167,10 +1130,10 @@ export function executeProgram(
             { line: instruction.line },
           )
         }
-        if (spec.constraint) {
-          const right = evaluate(spec.constraint.value, instruction.line)
+        for (const constraint of [...(spec.constraint ? [spec.constraint] : []), ...(spec.additionalConstraints ?? [])]) {
+          const right = evaluate(constraint.value, instruction.line)
           if (
-            !compare(val, spec.constraint.operator, right, instruction.line)
+            !compareValues(val, constraint.operator, right, instruction.line)
           ) {
             throw new IsmaError(
               `En el esquema '${instruction.schemaName}', el campo '${spec.name}' no cumple la restricción de valor.`,
@@ -1188,9 +1151,18 @@ export function executeProgram(
         !memory.has(instruction.source.name) &&
         tables.has(instruction.source.name)
       ) {
-        currentVal = (tables.get(instruction.source.name) as IsmaRecord[]).map(
-          (row) => cloneRecord(row),
-        )
+        const rows = tables.get(instruction.source.name) as IsmaRecord[]
+        const copiedRows: IsmaValue[] = []
+        for (const row of rows) {
+          consumeStep(instruction.line)
+          const copy = Object.create(null) as Record<string, IsmaValue>
+          for (const key of Object.keys(row)) {
+            consumeStep(instruction.line, true)
+            copy[key] = row[key]
+          }
+          copiedRows.push(copy)
+        }
+        currentVal = copiedRows
       } else {
         currentVal = evaluate(instruction.source, instruction.line)
       }
@@ -1200,93 +1172,137 @@ export function executeProgram(
           { line: instruction.line },
         )
       }
-      let items: IsmaValue[] = [...currentVal]
+      // copiar la lista también cuesta pasos; lo contamos aunque no haya filtros
+      // ni ordenación después.
+      let items: IsmaValue[] = []
+      for (const item of currentVal) {
+        consumeStep(instruction.line)
+        items.push(item)
+      }
       for (const step of instruction.steps) {
         if (step.kind === 'filter') {
           items = items.filter((item) => {
+            const scopeSnapshot = beginScopedBinding()
             const savedKeys: Array<{
               key: string
               existed: boolean
               prev: IsmaValue | undefined
             }> = []
             const bindTemp = (k: string, v: IsmaValue) => {
+              guardConstant(k, instruction.line)
               savedKeys.push({
                 key: k,
                 existed: memory.has(k),
                 prev: memory.get(k),
               })
-              memory.set(k, v)
-            }
-            bindTemp('elemento', item)
-            if (
-              item !== null &&
-              !Array.isArray(item) &&
-              typeof item === 'object'
-            ) {
-              for (const [k, v] of Object.entries(item)) {
-                bindTemp(normalizeMemoryName(k), v)
-              }
+              writeMemory(k, v)
             }
             try {
+              consumeStep(instruction.line)
+              const outerNames = new Set(memory.keys())
+              const alias = step.alias ?? 'elemento'
+              bindTemp(alias, item)
+              // el alias siempre representa el elemento completo. sin alias, mantenemos
+              // la forma antigua salvo que un campo choque con la memoria exterior;
+              // en ese caso hay que consultar el campo con el prefijo del elemento.
+              if (
+                !step.alias && item !== null &&
+                !Array.isArray(item) &&
+                typeof item === 'object'
+              ) {
+                for (const [k, v] of Object.entries(item)) {
+                  consumeStep(instruction.line)
+                  const fieldName = normalizeMemoryName(k)
+                  if (fieldName === alias) continue
+                  if (outerNames.has(fieldName)) guardConstant(fieldName, instruction.line)
+                  else bindTemp(fieldName, v)
+                }
+              }
+              checkInvariants(instruction.line)
               return evaluateCondition(step.condition, instruction.line)
             } finally {
-              for (let i = savedKeys.length - 1; i >= 0; i -= 1) {
-                let s = savedKeys[i]
-                if (s.existed) memory.set(s.key, s.prev as IsmaValue)
-                else memory.delete(s.key)
-              }
+              finishScopedBindings(scopeSnapshot, savedKeys.reverse().map(saved => ({
+                name: saved.key, existed: saved.existed, value: saved.prev,
+              })), instruction.line)
             }
           })
         } else if (step.kind === 'sort') {
           const dir = step.direction === 'desc' ? -1 : 1
-          items = [...items].sort((a, b) => {
-            const va =
-              step.field &&
-              a !== null &&
-              !Array.isArray(a) &&
-              typeof a === 'object'
-                ? readField(a, step.field, instruction.line)
-                : a
-            const vb =
-              step.field &&
-              b !== null &&
-              !Array.isArray(b) &&
-              typeof b === 'object'
-                ? readField(b, step.field, instruction.line)
-                : b
-            if (typeof va === 'number' && typeof vb === 'number')
-              return (va - vb) * dir
-            return displayValue(va).localeCompare(displayValue(vb), 'es') * dir
+          // leemos las claves antes de ordenar para validar incluso listas de un elemento.
+          const keyed = items.map((value) => {
+            consumeStep(instruction.line, Boolean(step.field))
+            if (!step.field) return { value, key: value }
+            return { value, key: readField(value, step.field, instruction.line) }
+          })
+          const typeRank = (value: IsmaValue): number =>
+            value === null ? 0 : typeof value === 'boolean' ? 1 :
+            typeof value === 'number' ? 2 : typeof value === 'string' ? 3 :
+            Array.isArray(value) ? 4 : 5
+          keyed.sort((a, b) => {
+            consumeStep(instruction.line, true)
+            const va = a.key, vb = b.key
+            const rank = typeRank(va) - typeRank(vb)
+            if (rank) return rank * dir
+            if (typeof va === 'number' && typeof vb === 'number') {
+              if (Number.isNaN(va)) return (Number.isNaN(vb) ? 0 : -1) * dir
+              if (Number.isNaN(vb)) return dir
+              return (va < vb ? -1 : va > vb ? 1 : 0) * dir
+            }
+            if (typeof va === 'boolean' && typeof vb === 'boolean') return (Number(va) - Number(vb)) * dir
+            const left = displayValue(va), right = displayValue(vb)
+            const localized = left.localeCompare(right, 'es')
+            checkTimeLimit(instruction.line)
+            return (localized || (left < right ? -1 : left > right ? 1 : 0)) * dir
+          })
+          items = keyed.map(({ value }) => {
+            consumeStep(instruction.line)
+            return value
           })
         } else if (step.kind === 'take') {
           let n = evaluate(step.count, instruction.line)
           if (typeof n !== 'number' || !Number.isInteger(n) || n < 0) {
             throw new IsmaError(
-              'La cantidad en "toma" debe ser un número entero positivo.',
+              'La cantidad en "toma" debe ser un número entero mayor o igual a 0.',
               { line: instruction.line },
             )
           }
-          items = items.slice(0, n)
+          const taken: IsmaValue[] = []
+          const end = Math.min(items.length, n)
+          for (let index = 0; index < end; index++) {
+            consumeStep(instruction.line)
+            taken.push(items[index])
+          }
+          items = taken
         } else if (step.kind === 'skip') {
           const n = evaluate(step.count, instruction.line)
           if (typeof n !== 'number' || !Number.isInteger(n) || n < 0) {
             throw new IsmaError(
-              'La cantidad en "salta" debe ser un número entero positivo.',
+              'La cantidad en "salta" debe ser un número entero mayor o igual a 0.',
               { line: instruction.line },
             )
           }
-          items = items.slice(n)
+          const skipped: IsmaValue[] = []
+          for (let index = Math.min(items.length, n); index < items.length; index++) {
+            consumeStep(instruction.line)
+            skipped.push(items[index])
+          }
+          items = skipped
         } else if (step.kind === 'map-field') {
-          items = items.map((item) =>
-            readField(item, step.field, instruction.line),
-          )
+          items = items.map((item) => {
+            consumeStep(instruction.line)
+            return readField(item, step.field, instruction.line)
+          })
         } else if (step.kind === 'reverse') {
-          items = [...items].reverse()
+          for (let left = 0, right = items.length - 1; left < right; left++, right--) {
+            consumeStep(instruction.line)
+            const value = items[left]
+            items[left] = items[right]
+            items[right] = value
+          }
         }
       }
       guardConstant(instruction.targetName, instruction.line)
-      memory.set(instruction.targetName, items)
-      checkInvariants(instruction.line)
+      setMemory(instruction.targetName, items, instruction.line)
       return undefined
     }
     if (instruction.kind === 'web-component-define') {
@@ -1303,29 +1319,33 @@ export function executeProgram(
       return undefined
     }
     if (instruction.kind === 'event-emit') {
-      const listeners = eventListeners.get(instruction.eventName) ?? []
+      if (callDepth >= MAX_CALL_DEPTH) {
+        throw new IsmaSandboxError(`Se alcanzó el límite seguro de ${MAX_CALL_DEPTH} llamadas de tareas o eventos anidados.`, { line: instruction.line })
+      }
+      const listeners = [...(eventListeners.get(instruction.eventName) ?? [])]
       const payloadVal = instruction.payload
         ? evaluate(instruction.payload, instruction.line)
         : undefined
-      for (const listener of listeners) {
-        const hadPrev = listener.payloadName
-          ? memory.has(listener.payloadName)
-          : false
-        const prevVal = listener.payloadName
-          ? memory.get(listener.payloadName)
-          : undefined
-        if (listener.payloadName && payloadVal !== undefined) {
-          memory.set(listener.payloadName, payloadVal)
-        }
-        try {
-          const result = executeMany(listener.body)
-          if (result !== undefined) return result
-        } finally {
-          if (listener.payloadName) {
-            if (hadPrev) memory.set(listener.payloadName, prevVal as IsmaValue)
-            else memory.delete(listener.payloadName)
+      callDepth += 1
+      try {
+        for (const listener of listeners) {
+          const hadPrev = listener.payloadName ? memory.has(listener.payloadName) : false
+          const prevVal = listener.payloadName ? memory.get(listener.payloadName) : undefined
+          const scopeSnapshot = listener.payloadName ? beginScopedBinding() : undefined
+          try {
+            if (listener.payloadName) {
+              guardConstant(listener.payloadName, instruction.line)
+              setMemory(listener.payloadName, payloadVal ?? null, instruction.line)
+            }
+            // devuelve sale del manejador, no de la tarea que emitió el evento.
+            executeMany(listener.body)
+          } finally {
+            if (listener.payloadName && scopeSnapshot)
+              finishScopedBinding(scopeSnapshot, listener.payloadName, hadPrev, prevVal, instruction.line)
           }
         }
+      } finally {
+        callDepth -= 1
       }
       return undefined
     }
@@ -1364,6 +1384,7 @@ export function executeProgram(
       return undefined
     }
     if (instruction.kind === 'table-create') {
+      if (tables.has(instruction.name)) throw new IsmaError(`Ya existe la tabla '${instruction.name}'.`, { line: instruction.line })
       tables.set(instruction.name, [])
       return undefined
     }
@@ -1382,7 +1403,7 @@ export function executeProgram(
         })
       }
       if (rows.length >= MAX_LIST_ITEMS) {
-        throw new IsmaError(
+        throw new IsmaSandboxError(
           `La tabla '${instruction.table}' alcanzó su límite de registros.`,
           { line: instruction.line },
         )
@@ -1391,6 +1412,7 @@ export function executeProgram(
       return undefined
     }
     if (instruction.kind === 'table-query') {
+      guardConstant(instruction.targetName, instruction.line)
       const rows = tables.get(instruction.table)
       if (!rows) {
         throw new IsmaError(`No existe la tabla '${instruction.table}'.`, {
@@ -1399,10 +1421,7 @@ export function executeProgram(
         })
       }
       if (!instruction.field || !instruction.operator || !instruction.value) {
-        memory.set(
-          instruction.targetName,
-          rows.map((row) => cloneRecord(row)),
-        )
+        setMemory(instruction.targetName, rows.map((row) => cloneRecord(row)), instruction.line)
         return undefined
       }
       const targetVal = evaluate(instruction.value, instruction.line)
@@ -1411,92 +1430,62 @@ export function executeProgram(
           (key) => normalizeText(key) === normalizeText(instruction.field!),
         )
         if (matches.length === 0) return false
-        return compare(
-          row[matches[0]],
+        return compareValues(
+          readField(row, instruction.field!, instruction.line),
           instruction.operator!,
           targetVal,
           instruction.line,
         )
       })
-      memory.set(
-        instruction.targetName,
-        filtered.map((row) => cloneRecord(row)),
-      )
+      setMemory(instruction.targetName, filtered.map((row) => cloneRecord(row)), instruction.line)
       return undefined
     }
     if (instruction.kind === 'web-create') {
-      const reactiveVars = collectReactiveVars(instruction.elements)
-      const expandedElements = expandWebElements(
-        instruction.elements,
-        webComponents,
-        memory,
-        instruction.line,
-        reactiveVars,
-      )
+      webSnapshotTaken = true
+      const templates: WebElementTemplate[] = []
+      expandWebElements(instruction.elements, webComponents, memory, instruction.line,
+        new Set(), 0, webElementBudget, templates)
+      const expandedElements = renderWebTemplates(templates)
       const initialState = buildInitialWebState(memory)
       const page: WebPageArtifact = {
         kind: 'web',
-        title: interpolateBraces(
-          instruction.title,
-          memory,
-          instruction.line,
-          false,
-        ),
+        title: interpolateBraces(instruction.title, memory, instruction.line, false),
         theme: instruction.theme,
         accent: instruction.accent,
         elements: expandedElements,
         ...(Object.keys(initialState).length > 0 ? { initialState } : {}),
       }
       activeWebPage = page
+      activeWebTemplates = templates
       artifacts.push(page)
       const summary = `Página web '${page.title}' lista (${page.elements.length} ${page.elements.length === 1 ? 'elemento' : 'elementos'}).`
-      output.push(summary)
-      write(summary)
-      emitTrace({
-        kind: 'output',
-        text: summary,
-        line: instruction.line,
-        callDepth,
-      })
+      appendOutput(summary, instruction.line)
       return undefined
     }
     if (instruction.kind === 'web-add') {
+      webSnapshotTaken = true
+      const added: WebElementTemplate[] = []
+      expandWebElements([instruction.element], webComponents, memory, instruction.line,
+        new Set(), 0, webElementBudget, added)
+      const combined = [...activeWebTemplates, ...added]
+      const elements = renderWebTemplates(combined)
       if (!activeWebPage) {
         activeWebPage = {
-          kind: 'web',
-          title: 'Mi página en IsmaCode',
-          theme: 'claro',
-          accent: '#e11d48',
-          elements: [],
-          initialState: buildInitialWebState(memory),
+          kind: 'web', title: 'Mi página en IsmaCode', theme: 'claro', accent: '#e11d48',
+          elements: [], initialState: buildInitialWebState(memory),
         }
         artifacts.push(activeWebPage)
       }
-      let reactiveVars = collectReactiveVars([
-        ...activeWebPage.elements,
-        instruction.element,
-      ])
-      const expanded = expandWebElements(
-        [instruction.element],
-        webComponents,
-        memory,
-        instruction.line,
-        reactiveVars,
-      )
-      activeWebPage.elements.push(...expanded)
+      const latestState = buildInitialWebState(memory)
+      activeWebPage.initialState = { ...latestState, ...activeWebPage.initialState }
+      activeWebTemplates = combined
+      activeWebPage.elements = elements
       return undefined
     }
     if (instruction.kind === 'game-create') {
       artifacts.push(instruction.spec)
       const summary = `Videojuego '${instruction.spec.title}' listo para jugar (${instruction.spec.width}×${instruction.spec.height}).`
-      output.push(summary)
-      write(summary)
-      emitTrace({
-        kind: 'output',
-        text: summary,
-        line: instruction.line,
-        callDepth,
-      })
+      appendOutput(summary, instruction.line)
       return undefined
     }
     if (instruction.kind === 'chart-create') {
@@ -1510,30 +1499,19 @@ export function executeProgram(
         }
         return { label: item.label, value: val }
       })
+      const title = interpolateBraces(instruction.title, memory, instruction.line, false)
       artifacts.push({
         kind: 'chart',
-        title: interpolateBraces(
-          instruction.title,
-          memory,
-          instruction.line,
-          false,
-        ),
+        title,
         chartType: instruction.chartType,
         items,
       })
-      const summary = `Gráfico '${instruction.title}' creado con ${items.length} datos.`
-      output.push(summary)
-      write(summary)
-      emitTrace({
-        kind: 'output',
-        text: summary,
-        line: instruction.line,
-        callDepth,
-      })
+      const summary = `Gráfico '${title}' creado con ${items.length} datos.`
+      appendOutput(summary, instruction.line)
       return undefined
     }
-    // console.log('ejecutando:', instruction.kind, 'linea', instruction.line) // debug viejo, borrar luego
     if (instruction.kind === 'add-field') {
+      guardConstant(instruction.name, instruction.line)
       if (!memory.has(instruction.name)) {
         throw new IsmaError(`Todavía no has guardado '${instruction.name}'.`, {
           line: instruction.line,
@@ -1566,7 +1544,7 @@ export function executeProgram(
         )
       }
       if (keys.length >= MAX_OBJECT_FIELDS) {
-        throw new IsmaError(
+        throw new IsmaSandboxError(
           `El objeto '${instruction.name}' ha alcanzado el límite de ${MAX_OBJECT_FIELDS} campos.`,
           {
             line: instruction.line,
@@ -1576,10 +1554,11 @@ export function executeProgram(
       const value = evaluate(instruction.value, instruction.line)
       let updated = cloneRecord(current)
       updated[instruction.field] = value
-      memory.set(instruction.name, updated)
+      setMemory(instruction.name, updated, instruction.line)
       return undefined
     }
     if (instruction.kind === 'set-field') {
+      guardConstant(instruction.name, instruction.line)
       if (!memory.has(instruction.name)) {
         throw new IsmaError(`Todavía no has guardado '${instruction.name}'.`, {
           line: instruction.line,
@@ -1597,9 +1576,9 @@ export function executeProgram(
           { line: instruction.line },
         )
       }
-      const matches = Object.keys(current).filter(
-        (key) => normalizeText(key) === normalizeText(instruction.field),
-      )
+      const matches = Object.hasOwn(current, instruction.field)
+        ? [instruction.field]
+        : Object.keys(current).filter((key) => normalizeText(key) === normalizeText(instruction.field))
       if (matches.length === 0) {
         throw new IsmaError(
           `El objeto '${instruction.name}' no tiene el campo '${instruction.field}'.`,
@@ -1620,10 +1599,51 @@ export function executeProgram(
       const value = evaluate(instruction.value, instruction.line)
       const updated = cloneRecord(current)
       updated[matches[0]] = value
-      memory.set(instruction.name, updated)
+      setMemory(instruction.name, updated, instruction.line)
+      return undefined
+    }
+    if (instruction.kind === 'set-index') {
+      guardConstant(instruction.name, instruction.line)
+      if (!memory.has(instruction.name)) {
+        throw new IsmaError(`Todavía no has guardado '${instruction.name}'.`, {
+          line: instruction.line,
+          hint: `Antes de actualizar elementos, escribe 'Guarda ${instruction.name} como una lista'.`,
+        })
+      }
+      const current = memory.get(instruction.name) as IsmaValue
+      if (!Array.isArray(current))
+        throw new IsmaError(`'${instruction.name}' no es una lista.`, {
+          line: instruction.line,
+        })
+      if (current.length === 0)
+        throw new IsmaError(
+          `La lista '${instruction.name}' está vacía y no tiene elementos para actualizar.`,
+          { line: instruction.line },
+        )
+      const position = evaluate(instruction.position, instruction.line)
+      if (
+        typeof position !== 'number' ||
+        !Number.isInteger(position) ||
+        position < 1
+      )
+        throw new IsmaError(
+          'La posición de un elemento debe ser un número entero a partir de 1.',
+          { line: instruction.line },
+        )
+      if (position > current.length)
+        throw new IsmaError(
+          `La lista solo tiene ${current.length} ${current.length === 1 ? 'elemento' : 'elementos'}; no existe la posición ${position}.`,
+          { line: instruction.line },
+        )
+      const value = evaluate(instruction.value, instruction.line)
+      const updated = [...current]
+      updated[position - 1] = value
+      ownership.owned.add(updated)
+      setMemory(instruction.name, updated, instruction.line)
       return undefined
     }
     if (instruction.kind === 'remove-field') {
+      guardConstant(instruction.name, instruction.line)
       if (!memory.has(instruction.name)) {
         throw new IsmaError(`Todavía no has guardado '${instruction.name}'.`, {
           line: instruction.line,
@@ -1641,9 +1661,9 @@ export function executeProgram(
           { line: instruction.line },
         )
       }
-      const matches = Object.keys(current).filter(
-        (key) => normalizeText(key) === normalizeText(instruction.field),
-      )
+      const matches = Object.hasOwn(current, instruction.field)
+        ? [instruction.field]
+        : Object.keys(current).filter((key) => normalizeText(key) === normalizeText(instruction.field))
       if (matches.length === 0) {
         throw new IsmaError(
           `El objeto '${instruction.name}' no tiene el campo '${instruction.field}'.`,
@@ -1661,10 +1681,11 @@ export function executeProgram(
           },
         )
       }
-      memory.set(instruction.name, cloneRecord(current, matches[0]))
+      setMemory(instruction.name, cloneRecord(current, matches[0]), instruction.line)
       return undefined
     }
     if (instruction.kind === 'file-read') {
+      guardConstant(instruction.name, instruction.line)
       if (!options.files) {
         throw new IsmaError(
           'Este programa necesita permiso para leer archivos.',
@@ -1680,12 +1701,7 @@ export function executeProgram(
       } catch (error) {
         throw fileFailure('leer', instruction.path, error, instruction.line)
       }
-      memory.set(
-        instruction.name,
-        instruction.format === 'json'
-          ? parseJson(contents, instruction.line)
-          : contents,
-      )
+      setMemory(instruction.name, instruction.format === 'json' ? parseJson(contents, instruction.line, 'archivo') : contents, instruction.line)
       return undefined
     }
     if (instruction.kind === 'file-write') {
@@ -1701,7 +1717,7 @@ export function executeProgram(
       const value = evaluate(instruction.value, instruction.line)
       const contents =
         instruction.format === 'json'
-          ? `${JSON.stringify(value, null, 2)}\n`
+          ? `${boundedJsonStringify(value, true)}\n`
           : displayValue(value)
       try {
         options.files.writeText(instruction.path, contents)
@@ -1722,14 +1738,11 @@ export function executeProgram(
       guardConstant(instruction.name, instruction.line)
       const current = memory.get(instruction.name) as IsmaValue
       const value = evaluate(instruction.value, instruction.line)
-      memory.set(
-        instruction.name,
-        calculate(current, instruction.operator, value, instruction.line),
-      )
-      checkInvariants(instruction.line)
+      setMemory(instruction.name, calculate(current, instruction.operator, value, instruction.line), instruction.line)
       return undefined
     }
     if (instruction.kind === 'append') {
+      guardConstant(instruction.name, instruction.line)
       if (!memory.has(instruction.name)) {
         throw new IsmaError(`Todavía no has guardado '${instruction.name}'.`, {
           line: instruction.line,
@@ -1740,23 +1753,49 @@ export function executeProgram(
       const value = evaluate(instruction.value, instruction.line)
       if (Array.isArray(current)) {
         if (current.length >= MAX_LIST_ITEMS) {
-          throw new IsmaError(
+          throw new IsmaSandboxError(
             `La lista '${instruction.name}' ha alcanzado el límite de ${MAX_LIST_ITEMS} elementos.`,
             {
               line: instruction.line,
             },
           )
         }
-        memory.set(instruction.name, [...current, value])
+        // las listas que nadie comparte se mutan en sitio; antes guardamos
+        // una copia de cada valor que todavía apunta al anterior; así un test
+        // o ámbito paga una sola copia, no una por cada añade.
+        if (!commit && !hasTrace && !webSnapshotTaken && !checkingInvariants &&
+            memory.get(instruction.name) === current && ownership.owned.has(current) && !ownership.shared.has(current)) {
+          const preserveSnapshot = (snapshot: Map<string, IsmaValue>): void => {
+            for (const [key, previous] of snapshot) {
+              if (previous === current) {
+                const copy = [...current]
+                snapshot.set(key, copy)
+                ownership.owned.add(copy)
+              }
+            }
+          }
+          for (const snapshot of scopeSnapshots) preserveSnapshot(snapshot.memory)
+          for (const snapshot of testMemorySnapshots) preserveSnapshot(snapshot)
+          const previousLength = current.length
+          current.push(value)
+          try {
+            if (invariants.length > 0) checkInvariants(instruction.line)
+          } catch (error) {
+            current.length = previousLength
+            throw error
+          }
+        } else {
+          const updated = [...current, value]
+          ownership.owned.add(updated)
+          setMemory(instruction.name, updated, instruction.line)
+        }
       } else {
-        memory.set(
-          instruction.name,
-          calculate(current, 'sumar', value, instruction.line),
-        )
+        setMemory(instruction.name, calculate(current, 'sumar', value, instruction.line), instruction.line)
       }
       return undefined
     }
     if (instruction.kind === 'remove') {
+      guardConstant(instruction.name, instruction.line)
       if (!memory.has(instruction.name)) {
         throw new IsmaError(`Todavía no has guardado '${instruction.name}'.`, {
           line: instruction.line,
@@ -1770,37 +1809,37 @@ export function executeProgram(
       const value = evaluate(instruction.value, instruction.line)
       let index = current.findIndex((item) => valuesEqual(item, value))
       if (index >= 0)
-        memory.set(
-          instruction.name,
-          current.filter((_, itemIndex) => itemIndex !== index),
-        )
+        setMemory(instruction.name, current.filter((_, itemIndex) => itemIndex !== index), instruction.line)
       return undefined
     }
     if (instruction.kind === 'range-loop') {
+      guardConstant(instruction.itemName, instruction.line)
       const from = evaluate(instruction.from, instruction.line)
       const to = evaluate(instruction.to, instruction.line)
       if (
         typeof from !== 'number' ||
         typeof to !== 'number' ||
-        !Number.isInteger(from) ||
-        !Number.isInteger(to)
+        !Number.isSafeInteger(from) ||
+        !Number.isSafeInteger(to)
       ) {
-        throw new IsmaError('Para contar necesito dos números enteros.', {
+        throw new IsmaError('Para contar necesito dos números enteros seguros.', {
           line: instruction.line,
         })
       }
       const step = from <= to ? 1 : -1
       const total = Math.abs(to - from) + 1
       if (total > MAX_WHILE_ITERATIONS) {
-        throw new IsmaError(
+        throw new IsmaSandboxError(
           `El conteo supera el límite seguro de ${MAX_WHILE_ITERATIONS} pasos.`,
           { line: instruction.line },
         )
       }
       const hadPrev = memory.has(instruction.itemName)
       const prevVal = memory.get(instruction.itemName)
+      const scopeSnapshot = beginScopedBinding()
       try {
         for (let i = 0; i < total; i += 1) {
+          consumeStep(instruction.line)
           let val = from + i * step
           emitTrace({
             kind: 'iteration',
@@ -1810,17 +1849,17 @@ export function executeProgram(
             line: instruction.line,
             callDepth,
           })
-          memory.set(instruction.itemName, val)
+          setMemory(instruction.itemName, val, instruction.line)
           let result = executeMany(instruction.body)
           if (result !== undefined) return result
         }
       } finally {
-        if (hadPrev) memory.set(instruction.itemName, prevVal as IsmaValue)
-        else memory.delete(instruction.itemName)
+        finishScopedBinding(scopeSnapshot, instruction.itemName, hadPrev, prevVal, instruction.line)
       }
       return undefined
     }
     if (instruction.kind === 'for-each') {
+      guardConstant(instruction.itemName, instruction.line)
       let source = evaluate(instruction.source, instruction.line)
       if (!Array.isArray(source))
         throw new IsmaError('Solo puedo recorrer una lista.', {
@@ -1828,9 +1867,11 @@ export function executeProgram(
         })
       let hadPreviousValue = memory.has(instruction.itemName)
       const previousValue = memory.get(instruction.itemName)
+      const scopeSnapshot = beginScopedBinding()
       try {
         let items = [...source]
         for (const [index, item] of items.entries()) {
+          consumeStep(instruction.line)
           emitTrace({
             kind: 'iteration',
             loop: 'for-each',
@@ -1839,14 +1880,13 @@ export function executeProgram(
             line: instruction.line,
             callDepth,
           })
-          memory.set(instruction.itemName, item)
+          if (Array.isArray(item)) ownership.shared.add(item)
+          setMemory(instruction.itemName, item, instruction.line)
           const result = executeMany(instruction.body)
           if (result !== undefined) return result
         }
       } finally {
-        if (hadPreviousValue)
-          memory.set(instruction.itemName, previousValue as IsmaValue)
-        else memory.delete(instruction.itemName)
+        finishScopedBinding(scopeSnapshot, instruction.itemName, hadPreviousValue, previousValue, instruction.line)
       }
       return undefined
     }
@@ -1861,12 +1901,13 @@ export function executeProgram(
         )
       }
       if (times > 100_000) {
-        throw new IsmaError(
+        throw new IsmaSandboxError(
           'La repetición supera el límite seguro de 100000 veces.',
           { line: instruction.line },
         )
       }
       for (let index = 0; index < times; index += 1) {
+        consumeStep(instruction.line)
         emitTrace({
           kind: 'iteration',
           loop: 'repeat',
@@ -1894,9 +1935,10 @@ export function executeProgram(
           callDepth,
         })
         if (!matches) break
+        consumeStep(instruction.line)
         iteration += 1
         if (iteration > MAX_WHILE_ITERATIONS) {
-          throw new IsmaError(
+          throw new IsmaSandboxError(
             `El bucle 'Mientras' superó el límite seguro de ${MAX_WHILE_ITERATIONS} vueltas.`,
             {
               line: instruction.line,
@@ -1921,51 +1963,55 @@ export function executeProgram(
     return executeMany(result ? instruction.body : instruction.otherwise)
   }
 
-  const execute = (instruction: Instruction): IsmaValue | undefined => {
+  const checkTimeLimit = (line: number): void => {
+    if (maxTimeMs !== undefined && Date.now() - startTime > maxTimeMs) {
+      throw new IsmaSandboxError(
+        `El programa superó el tiempo máximo de ${maxTimeMs} ms en modo aislado.`,
+        { line },
+      )
+    }
+  }
+
+  const consumeStep = (line: number, checkTime = false): void => {
     stepsExecuted += 1
     if (stepsExecuted > maxSteps) {
       throw new IsmaSandboxError(
         `El programa superó el límite seguro de ${maxSteps} pasos de ejecución.`,
-        {
-          line: instruction.line,
-          hint: 'Revisa si hay un bucle infinito o divide el trabajo en pasos más pequeños.',
-        },
+        { line, hint: 'Revisa si hay un bucle infinito o divide el trabajo en pasos más pequeños.' },
       )
     }
-    if (
-      maxTimeMs !== undefined &&
-      stepsExecuted % 250 === 0 &&
-      Date.now() - startTime > maxTimeMs
-    ) {
-      throw new IsmaSandboxError(
-        `El programa superó el tiempo máximo de ${maxTimeMs} ms en modo aislado.`,
-        {
-          line: instruction.line,
-        },
-      )
-    }
-    if (!hasTrace) {
+    if (maxTimeMs !== undefined && (checkTime || stepsExecuted % 250 === 0)) checkTimeLimit(line)
+  }
+
+  const execute = (instruction: Instruction): IsmaValue | undefined => {
+    consumeStep(instruction.line)
+    if (!hasTrace || traceStopped) {
       return executeInstruction(instruction)
     }
     const depth = callDepth
-    const before = new Map(memory)
+    const before = new Map<string, TraceMemoryBefore>()
     emitTrace({
       kind: 'instruction-start',
       instructionKind: instruction.kind,
       line: instruction.line,
       callDepth: depth,
     })
+    traceFrames.push(before)
+    let frameActive = true
     try {
       const result = executeInstruction(instruction)
+      traceFrames.pop()
+      frameActive = false
       emitTrace({
         kind: 'instruction-end',
         instructionKind: instruction.kind,
         line: instruction.line,
         callDepth: depth,
-        memoryChanges: memoryChanges(before),
+        memoryChanges: traceStopped || traceCount >= maxTraceEvents ? [] : memoryChanges(before),
       })
       return result
     } catch (error) {
+      if (frameActive) traceFrames.pop()
       emitTrace({
         kind: 'error',
         message: error instanceof Error ? error.message : String(error),
@@ -1978,7 +2024,11 @@ export function executeProgram(
   }
 
   executeMany(program.instructions)
+  if (commit) commit({ memory, constants, invariants, schemas, webComponents,
+    webElementCount: webElementBudget.count, eventListeners, functions, tables,
+    artifacts, activeWebPage, activeWebTemplates })
   return {
+    engineUsed: 'interpreter',
     output,
     memory,
     ...(artifacts.length > 0 ? { artifacts } : {}),

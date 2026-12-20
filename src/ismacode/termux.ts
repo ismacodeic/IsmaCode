@@ -1,4 +1,4 @@
-import { accessSync, constants } from 'node:fs'
+import { accessSync, constants, statSync } from 'node:fs'
 import { spawn, spawnSync } from 'node:child_process'
 import path from 'node:path'
 import os from 'node:os'
@@ -23,8 +23,8 @@ export type BrowserCandidate = readonly [
   args: readonly string[],
 ]
 
-// cosas especificas de android/termux pq desarrollo la mitad del tiempo desde el movil
-// ojo q en algunos android termux-open-url falla si no esta instalado termux-api, por eso el fallback a "am"
+// utilidades de android y termux; aquí van los fallbacks que no están en escritorio.
+// ojo: termux-open-url puede no tener termux-api; si falla, probamos con am.
 
 export function isTermuxEnvironment(
   env: NodeJS.ProcessEnv = process.env,
@@ -36,14 +36,14 @@ export function isTermuxEnvironment(
     env.TERMUX_VERSION.trim().length > 0
   )
     return true
-  if (typeof env.PREFIX === 'string' && env.PREFIX.includes('com.termux'))
+  if (typeof env.PREFIX === 'string' && env.PREFIX.startsWith('/data/data/com.termux/'))
     return true
   return false
 }
 
-export function getTermuxPrefix(env: NodeJS.ProcessEnv = process.env): string {
-  if (typeof env.PREFIX === 'string' && env.PREFIX.trim().length > 0) {
-    return env.PREFIX.trim()
+export function getTermuxPrefix(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
+  if (isTermuxEnvironment(env, platform) && typeof env.PREFIX === 'string' && /^\/[A-Za-z0-9._\/-]+$/.test(env.PREFIX)) {
+    return env.PREFIX.replace(/\/+$/, '') || '/data/data/com.termux/files/usr'
   }
   return '/data/data/com.termux/files/usr'
 }
@@ -60,7 +60,7 @@ export function resolveShellShebang(
   const termux =
     options.isTermux ?? isTermuxEnvironment(options.env, options.platform)
   if (termux) {
-    return `#!${getTermuxPrefix(options.env)}/bin/${shell}`
+    return `#!${getTermuxPrefix(options.env, options.platform)}/bin/${shell}`
   }
   return `#!/usr/bin/env ${shell}`
 }
@@ -73,7 +73,7 @@ export function commandExists(
   if (path.isAbsolute(command)) {
     try {
       accessSync(command, constants.X_OK)
-      return true
+      return statSync(command).isFile()
     } catch {
       return false
     }
@@ -86,8 +86,9 @@ export function commandExists(
     if (!dir) continue
     for (const ext of extensions) {
       try {
-        accessSync(path.join(dir, `${command}${ext}`), constants.X_OK)
-        return true
+        const target = path.join(dir, `${command}${ext}`)
+        accessSync(target, constants.X_OK)
+        if (statSync(target).isFile()) return true
       } catch {}
     }
   }
@@ -108,7 +109,7 @@ export function detectRuntimeEnvironment(
   platform: NodeJS.Platform = process.platform,
 ): RuntimeEnvironment {
   const termux = isTermuxEnvironment(env, platform)
-  const prefix = termux ? getTermuxPrefix(env) : env.PREFIX
+  const prefix = termux ? getTermuxPrefix(env, platform) : env.PREFIX
   const home = env.HOME || os.homedir()
 
   return {
@@ -117,7 +118,7 @@ export function detectRuntimeEnvironment(
     nodeVersion: process.version,
     prefix,
     termuxVersion: env.TERMUX_VERSION,
-    binDir: termux ? path.join(getTermuxPrefix(env), 'bin') : undefined,
+    binDir: termux ? path.join(getTermuxPrefix(env, platform), 'bin') : undefined,
     hasTermuxOpenUrl: commandExists('termux-open-url', env),
     hasTermuxOpen: commandExists('termux-open', env),
     hasTermuxClipboard: commandExists('termux-clipboard-set', env),
@@ -135,6 +136,13 @@ export function getBrowserOpenCandidates(
     env?: NodeJS.ProcessEnv
   } = {},
 ): BrowserCandidate[] {
+  if (/[\x00-\x20\x7f]/.test(url)) return []
+  try {
+    const parsed = new URL(url)
+    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) return []
+  } catch {
+    return []
+  }
   const platform = options.platform ?? process.platform
   const termux = options.isTermux ?? isTermuxEnvironment(options.env, platform)
 
@@ -157,10 +165,7 @@ export function getBrowserOpenCandidates(
     ]
   }
   if (platform === 'win32') {
-    return [
-      ['cmd', ['/c', 'start', '', 'msedge', `--app=${url}`]],
-      ['cmd', ['/c', 'start', '', url]],
-    ]
+    return [['rundll32.exe', ['url.dll,FileProtocolHandler', url]]]
   }
   return [
     ['google-chrome', [`--app=${url}`]],
@@ -169,26 +174,51 @@ export function getBrowserOpenCandidates(
   ]
 }
 
-export function openUrlInBrowser(
+export async function openUrlInBrowser(
   url: string,
   options: {
     isTermux?: boolean
     platform?: NodeJS.Platform
     env?: NodeJS.ProcessEnv
+    startupTimeoutMs?: number
   } = {},
-): { opened: boolean; command?: string } {
+): Promise<{ opened: boolean; command?: string }> {
   const candidates = getBrowserOpenCandidates(url, options)
   const env = options.env ?? process.env
   const platform = options.platform ?? process.platform
+  const startupTimeoutMs = Math.max(50, Math.min(options.startupTimeoutMs ?? 750, 2_000))
 
   for (const [cmd, args] of candidates) {
     if (platform !== 'win32' && !commandExists(cmd, env)) continue
-    try {
-      const child = spawn(cmd, [...args], { detached: true, stdio: 'ignore' })
-      child.on('error', () => {})
-      child.unref()
-      return { opened: true, command: cmd }
-    } catch {}
+    const opened = await new Promise<boolean>((resolve) => {
+      let spawned = false
+      let settled = false
+      let timer: NodeJS.Timeout | undefined
+      const finish = (success: boolean) => {
+        if (settled) return
+        settled = true
+        if (timer) clearTimeout(timer)
+        resolve(success)
+      }
+      try {
+        const child = spawn(cmd, [...args], { detached: true, stdio: 'ignore', env })
+        child.once('error', () => finish(false))
+        child.once('spawn', () => {
+          spawned = true
+          // algunas aplicaciones de escritorio se quedan abiertas; basta
+          // con confirmar que el proceso arrancó antes de soltarlo.
+          timer = setTimeout(() => {
+            child.unref()
+            finish(true)
+          }, startupTimeoutMs)
+          timer.unref()
+        })
+        child.once('exit', (code) => finish(spawned && code === 0))
+      } catch {
+        finish(false)
+      }
+    })
+    if (opened) return { opened: true, command: cmd }
   }
 
   return { opened: false }
@@ -218,6 +248,7 @@ export function fixTermuxShebang(
     return false
   const result = spawnSync('termux-fix-shebang', [filePath], {
     stdio: 'ignore',
+    env,
   })
   return result.status === 0
 }

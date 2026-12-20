@@ -4,6 +4,7 @@ node_modules/
 
 # salida de compilacion
 dist/
+dist-escritorio/
 *.tsbuildinfo
 
 # paquetes locales y salida de compilados
@@ -15,4 +16,9 @@ paquete-*/
 .DS_Store
 Thumbs.db
 .env
-.env.local
+.env.*
+!.env.example
+
+# material fuente temporal de auditoría (no distribuir con el paquete)
+.cache-pdf.txt
+/dropbox/
