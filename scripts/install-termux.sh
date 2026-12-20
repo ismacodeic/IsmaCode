@@ -3,6 +3,10 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PREFIX_DIR="${PREFIX:-/data/data/com.termux/files/usr}"
+if [[ ! "${PREFIX_DIR}" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+  echo "Error: PREFIX no es una ruta segura para el shebang." >&2
+  exit 1
+fi
 BIN_DIR="${PREFIX_DIR}/bin"
 ISMA_BIN="${BIN_DIR}/isma"
 CLI_ENTRY="${ROOT_DIR}/dist/src/cli.js"
@@ -35,13 +39,11 @@ fi
 
 if [ "${NEEDS_BUILD}" -eq 1 ]; then
   echo "Compilando el motor de IsmaCode..."
-  if command -v pnpm >/dev/null 2>&1; then
-    (cd "${ROOT_DIR}" && pnpm build:isma)
-  elif [ -x "${ROOT_DIR}/node_modules/.bin/tsc" ]; then
+  if [ -x "${ROOT_DIR}/node_modules/.bin/tsc" ]; then
     (cd "${ROOT_DIR}" && "${ROOT_DIR}/node_modules/.bin/tsc" -p tsconfig.isma.json)
   else
     echo "Instalando TypeScript localmente para compilar IsmaCode..."
-    (cd "${ROOT_DIR}" && npm install --no-audit --no-fund typescript @types/node && npx tsc -p tsconfig.isma.json)
+    (cd "${ROOT_DIR}" && npm install --no-save --no-audit --no-fund typescript @types/node && npx tsc -p tsconfig.isma.json)
   fi
 fi
 
@@ -50,10 +52,9 @@ if command -v termux-fix-shebang >/dev/null 2>&1 && [ -f "${CLI_ENTRY}" ]; then
 fi
 
 mkdir -p "${BIN_DIR}"
-cat > "${ISMA_BIN}" <<EOF
-#!${PREFIX_DIR}/bin/sh
-exec node "${CLI_ENTRY}" "\$@"
-EOF
+# las comillas posix evitan que los caracteres de la ruta se ejecuten como shell.
+QUOTED_CLI="${CLI_ENTRY//\'/\'\\\'\'}"
+printf '#!%s/bin/sh\nexec node '\''%s'\'' "$@"\n' "${PREFIX_DIR}" "${QUOTED_CLI}" > "${ISMA_BIN}"
 chmod +x "${ISMA_BIN}"
 
 echo ""

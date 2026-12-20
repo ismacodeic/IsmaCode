@@ -1,7 +1,10 @@
-import { findClosestMatch, IsmaError } from './errors.js'
+import { findClosestMatch, IsmaError, IsmaSandboxError } from './errors.js'
+import { renderTextWithMemory } from './formatting.js'
 import {
+  calculate,
   cloneRecord,
-  convertJsonValue,
+  compareValues,
+  parseJson,
   DEFAULT_MAX_STEPS,
   MAX_CALL_DEPTH,
   MAX_LIST_ITEMS,
@@ -11,12 +14,14 @@ import {
   MAX_STRING_LENGTH,
   MAX_WHILE_ITERATIONS,
   readField,
+  randomInteger,
   valuesEqual,
 } from './shared.js'
 import {
   displayValue,
-  isForbiddenKey,
-  normalizeMemoryName,
+  countTextGraphemes,
+  boundedJsonStringify,
+  withFormatTimeLimit,
   normalizeText,
 } from './text.js'
 import type {
@@ -31,9 +36,9 @@ import type {
   Program,
 } from './types.js'
 
-// esto es un compilador jit casero q genera js al vuelo pq el interprete por AST iba lentisimo en fib(24)
+// el jit compila a js al vuelo para acelerar programas con muchos cálculos.
 
-export class IsmaJitSandboxError extends IsmaError {}
+export class IsmaJitSandboxError extends IsmaSandboxError {}
 
 const UNSET = Symbol('isma-unset')
 
@@ -47,9 +52,11 @@ export type JitRunOptions = {
 type CompiledProgram = {
   fn: (rt: JitRuntimeHelpers) => void
   slotNames: string[]
+  literals: Array<Extract<Expression, { kind: 'literal' }>>
 }
 
 type JitRuntimeHelpers = {
+  literals: Array<Extract<Expression, { kind: 'literal' }>>
   UNSET: symbol
   initValues: (IsmaValue | symbol)[]
   maxSteps: number
@@ -70,6 +77,7 @@ type JitRuntimeHelpers = {
     values: (IsmaValue | symbol)[],
     hint?: string,
   ) => never
+  invalidCall: (name: string, expected: number | null, args: IsmaValue[], line: number) => never
   constErr: (name: string, line: number) => never
   overflow: (line: number) => never
   divZero: (line: number) => never
@@ -78,7 +86,7 @@ type JitRuntimeHelpers = {
     op: ArithmeticOperator,
     right: IsmaValue,
     line: number,
-  ) => number
+  ) => IsmaValue
   cmp: (
     left: IsmaValue,
     op: ComparisonOperator,
@@ -97,6 +105,9 @@ type JitRuntimeHelpers = {
     entries: Array<[string, IsmaValue]>,
     line: number,
   ) => Record<string, IsmaValue>
+  objectKey: (value: IsmaValue, line: number) => string
+  assertObjectKey: (target: Record<string, IsmaValue>, key: string, line: number) => void
+  objectSet: (target: Record<string, IsmaValue>, key: string, value: IsmaValue, line: number) => Record<string, IsmaValue>
   readField: (value: IsmaValue, field: string, line: number) => IsmaValue
   addField: (
     current: IsmaValue,
@@ -112,6 +123,13 @@ type JitRuntimeHelpers = {
     val: IsmaValue,
     line: number,
   ) => Record<string, IsmaValue>
+  setIndex: (
+    current: IsmaValue,
+    name: string,
+    getPosition: () => IsmaValue,
+    getValue: () => IsmaValue,
+    line: number,
+  ) => IsmaValue[]
   removeField: (
     current: IsmaValue,
     name: string,
@@ -145,6 +163,7 @@ type JitRuntimeHelpers = {
     line: number,
     shared: WeakSet<IsmaValue[]>,
   ) => IsmaValue
+  assertListForRemove: (current: IsmaValue, name: string, line: number) => void
   remove: (
     current: IsmaValue,
     name: string,
@@ -175,6 +194,7 @@ const SUPPORTED_INSTRUCTIONS = new Set<Instruction['kind']>([
   'store',
   'add-field',
   'set-field',
+  'set-index',
   'remove-field',
   'change',
   'append',
@@ -242,7 +262,10 @@ function collectExprNames(expr: Expression, out: Set<string>): void {
       for (const item of expr.items) collectExprNames(item, out)
       return
     case 'object':
-      for (const f of expr.fields) collectExprNames(f.value, out)
+      for (const field of expr.fields) {
+        if ('key' in field) collectExprNames(field.key, out)
+        collectExprNames(field.value, out)
+      }
       return
     case 'count':
       collectExprNames(expr.value, out)
@@ -282,6 +305,10 @@ function collectCondNames(cond: ConditionNode, out: Set<string>): void {
   if (cond.kind === 'compare') {
     collectExprNames(cond.left, out)
     collectExprNames(cond.right, out)
+  } else if (cond.kind === 'between') {
+    collectExprNames(cond.value, out)
+    collectExprNames(cond.min, out)
+    collectExprNames(cond.max, out)
   } else if (cond.kind === 'truthy') {
     collectExprNames(cond.value, out)
   } else {
@@ -309,6 +336,11 @@ function collectInstrNames(
       case 'add-field':
       case 'set-field':
         out.add(instr.name)
+        collectExprNames(instr.value, out)
+        break
+      case 'set-index':
+        out.add(instr.name)
+        collectExprNames(instr.position, out)
         collectExprNames(instr.value, out)
         break
       case 'remove-field':
@@ -386,6 +418,7 @@ export function compileProgramToJit(program: Program): CompiledProgram | null {
   if (cached) return cached
   if (!isJitEligible(program)) return null
 
+  const literals: Array<Extract<Expression, { kind: 'literal' }>> = []
   const allNames = new Set<string>()
   const possibleConstants = new Set<string>()
   let topNames = new Set<string>()
@@ -440,9 +473,8 @@ export function compileProgramToJit(program: Program): CompiledProgram | null {
   let slotIndex = new Map<string, number>()
   slotNames.forEach((name, idx) => slotIndex.set(name, idx))
 
-  // 2 putos meses para codear esta parte y todavia me da miedo tocarla
-  // si la funcion no imprime ni comparte variables con otras, podemos usar vars locales en js
-  // (nota: antes esto rompia la recursion pq pisaba los slots globales, ya esta arreglado)
+  // un parámetro puede ser local de js si ninguna otra tarea lo ve; los slots compartidos
+  // mantienen la misma visibilidad y restauración que en el intérprete.
   let lexicalParamsByFn = new Map<string, Map<string, string>>()
   const lexicalLocalsByFn = new Map<
     string,
@@ -466,19 +498,13 @@ export function compileProgramToJit(program: Program): CompiledProgram | null {
         return false
       }
       fn.parameters.forEach((param, pIdx) => {
-        if (!isUsedByOtherFn(param)) {
+        if (!possibleConstants.has(param) && !isUsedByOtherFn(param)) {
           lexMap.set(param, `_p${pIdx}`)
         }
       })
-      let localIdx = 0
-      for (const storedName of fnStoredNames.get(fn.name) ?? []) {
-        if (lexMap.has(storedName)) continue
-        if (!topNames.has(storedName) && !isUsedByOtherFn(storedName)) {
-          const jsVar = `_l${localIdx++}`
-          lexMap.set(storedName, jsVar)
-          localList.push({ name: storedName, jsVar })
-        }
-      }
+      // las escrituras de llamadas anidadas se restauran por marco; las de la llamada exterior
+      // siguen visibles, como en el intérprete. pasarlas a locales de js escondería esos valores
+      // y también ocultaría initialMemory antes del primer store.
     }
     lexicalParamsByFn.set(fn.name, lexMap)
     lexicalLocalsByFn.set(fn.name, localList)
@@ -499,7 +525,7 @@ export function compileProgramToJit(program: Program): CompiledProgram | null {
     lex: ReadonlyMap<string, string>,
   ): string => {
     let p = lex.get(name)
-    if (p) return p
+    if (p) return `(${p} !== UNSET ? ${p} : __rt.missing(${JSON.stringify(name)}, ${line}, _snap()))`
     const v = `v${slotIndex.get(name)!}`
     return `(${v} !== UNSET ? ${v} : __rt.missing(${JSON.stringify(name)}, ${line}, _snap()))`
   }
@@ -511,12 +537,19 @@ export function compileProgramToJit(program: Program): CompiledProgram | null {
   ): string => {
     switch (expr.kind) {
       case 'literal':
+        // pasar por json alteraría -0, ciclos o claves especiales; dejamos estos valores
+        // en la tabla de literales para conservarlos tal cual.
+        if ((expr.value !== null && typeof expr.value === 'object') ||
+            (typeof expr.value === 'number' && (!Number.isFinite(expr.value) || Object.is(expr.value, -0)))) {
+          const index = literals.push(expr) - 1
+          return `__rt.literals[${index}].value`
+        }
         return JSON.stringify(expr.value)
       case 'memory':
         return slotRead(expr.name, line, lex)
       case 'maybe-memory': {
         const p = lex.get(expr.name)
-        if (p) return p
+        if (p) return `(${p} !== UNSET ? ${p} : ${JSON.stringify(expr.raw)})`
         const idx = slotIndex.get(expr.name)
         if (idx === undefined) return JSON.stringify(expr.raw)
         return `(v${idx} !== UNSET ? v${idx} : ${JSON.stringify(expr.raw)})`
@@ -528,28 +561,32 @@ export function compileProgramToJit(program: Program): CompiledProgram | null {
         const b = nextTmp()
         const res = nextTmp()
         if (expr.operator === 'sumar') {
-          return `((${a} = ${l}), (${b} = ${r}), (typeof ${a} === 'number' && typeof ${b} === 'number' && Number.isFinite(${res} = ${a} + ${b})) ? ${res} : __rt.calc(${a}, 'sumar', ${b}, ${line}))`
+          return `((${a} = ${l}), (${b} = ${r}), (typeof ${a} === 'number' && typeof ${b} === 'number' && Number.isFinite(${res} = ${a} + ${b})) ? (${res} === 0 ? 0 : ${res}) : __rt.calc(${a}, 'sumar', ${b}, ${line}))`
         }
         if (expr.operator === 'restar') {
-          return `((${a} = ${l}), (${b} = ${r}), (typeof ${a} === 'number' && typeof ${b} === 'number' && Number.isFinite(${res} = ${a} - ${b})) ? ${res} : __rt.calc(${a}, 'restar', ${b}, ${line}))`
+          return `((${a} = ${l}), (${b} = ${r}), (typeof ${a} === 'number' && typeof ${b} === 'number' && Number.isFinite(${res} = ${a} - ${b})) ? (${res} === 0 ? 0 : ${res}) : __rt.calc(${a}, 'restar', ${b}, ${line}))`
         }
         if (expr.operator === 'multiplicar') {
-          return `((${a} = ${l}), (${b} = ${r}), (typeof ${a} === 'number' && typeof ${b} === 'number' && Number.isFinite(${res} = ${a} * ${b})) ? ${res} : __rt.calc(${a}, 'multiplicar', ${b}, ${line}))`
+          return `((${a} = ${l}), (${b} = ${r}), (typeof ${a} === 'number' && typeof ${b} === 'number' && Number.isFinite(${res} = ${a} * ${b})) ? (${res} === 0 ? 0 : ${res}) : __rt.calc(${a}, 'multiplicar', ${b}, ${line}))`
         }
         if (expr.operator === 'dividir') {
-          return `((${a} = ${l}), (${b} = ${r}), (typeof ${a} === 'number' && typeof ${b} === 'number' && ${b} !== 0 && Number.isFinite(${res} = ${a} / ${b})) ? ${res} : __rt.calc(${a}, 'dividir', ${b}, ${line}))`
+          return `((${a} = ${l}), (${b} = ${r}), (typeof ${a} === 'number' && typeof ${b} === 'number' && ${b} !== 0 && Number.isFinite(${res} = ${a} / ${b})) ? (${res} === 0 ? 0 : ${res}) : __rt.calc(${a}, 'dividir', ${b}, ${line}))`
         }
-        return `((${a} = ${l}), (${b} = ${r}), (typeof ${a} === 'number' && typeof ${b} === 'number' && ${b} !== 0 && Number.isFinite(${res} = ${a} % ${b})) ? ${res} : __rt.calc(${a}, 'modulo', ${b}, ${line}))`
+        return `((${a} = ${l}), (${b} = ${r}), (typeof ${a} === 'number' && typeof ${b} === 'number' && ${b} !== 0 && Number.isFinite(${res} = ${a} % ${b})) ? (${res} === 0 ? 0 : ${res}) : __rt.calc(${a}, 'modulo', ${b}, ${line}))`
       }
       case 'list':
         return `[${expr.items.map((item) => `__rt.markShared(${emitExpr(item, line, lex)}, _sh)`).join(', ')}]`
       case 'object': {
         const o = nextTmp()
         let assigns = expr.fields
-          .map(
-            (f) =>
-              `(${o}[${JSON.stringify(f.name)}] = ${emitExpr(f.value, line, lex)})`,
-          )
+          .map((field) => {
+            const key = nextTmp()
+            const val = nextTmp()
+            const rawKey = 'key' in field
+              ? `__rt.objectKey(${emitExpr(field.key, line, lex)}, ${line})`
+              : JSON.stringify(field.name)
+            return `((${key} = ${rawKey}), __rt.assertObjectKey(${o}, ${key}, ${line}), (${val} = __rt.markShared(${emitExpr(field.value, line, lex)}, _sh)), __rt.objectSet(${o}, ${key}, ${val}, ${line}))`
+          })
           .join(', ')
         return assigns
           ? `((${o} = Object.create(null)), ${assigns}, ${o})`
@@ -561,11 +598,12 @@ export function compileProgramToJit(program: Program): CompiledProgram | null {
         return `__rt.keys(${emitExpr(expr.source, line, lex)}, ${line})`
       case 'index': {
         const src = emitExpr(expr.source, line, lex)
-        const pos =
-          expr.position === 'first' || expr.position === 'last'
-            ? JSON.stringify(expr.position)
-            : emitExpr(expr.position, line, lex)
-        return `__rt.index(${src}, ${pos}, ${line})`
+        if (expr.position === 'first' || expr.position === 'last')
+          return `__rt.index(${src}, ${JSON.stringify(expr.position)}, ${line})`
+        const saved = nextTmp()
+        const pos = emitExpr(expr.position, line, lex)
+        // validamos la lista antes de calcular la posición, que puede tener efectos.
+        return `((${saved} = ${src}), __rt.index(${saved}, 'first', ${line}), __rt.index(${saved}, ${pos}, ${line}))`
       }
       case 'field': {
         const src = nextTmp()
@@ -573,10 +611,12 @@ export function compileProgramToJit(program: Program): CompiledProgram | null {
         return `((${src} = ${emitExpr(expr.source, line, lex)}), (${src} !== null && typeof ${src} === 'object' && !Array.isArray(${src}) && Object.hasOwn(${src}, ${k})) ? ${src}[${k}] : __rt.readField(${src}, ${k}, ${line}))`
       }
       case 'call': {
-        const target = fnByName.get(expr.name)!
+        const target = fnByName.get(expr.name)
         const args = expr.arguments
           .map((a) => `__rt.markShared(${emitExpr(a, line, lex)}, _sh)`)
           .join(', ')
+        if (!target || target.def.parameters.length !== expr.arguments.length)
+          return `__rt.invalidCall(${JSON.stringify(expr.name)}, ${target ? target.def.parameters.length : 'null'}, [${args}], ${line})`
         const prefix = args ? `${args}, ` : ''
         return `f${target.index}(${prefix}${line}, true)`
       }
@@ -598,6 +638,10 @@ export function compileProgramToJit(program: Program): CompiledProgram | null {
     line: number,
     lex: ReadonlyMap<string, string>,
   ): string => {
+    if (cond.kind === 'between') {
+      const subject = nextTmp()
+      return `((${subject} = ${emitExpr(cond.value, line, lex)}), __rt.cmp(${subject}, 'mayor-o-igual', ${emitExpr(cond.min, line, lex)}, ${line}) && __rt.cmp(${subject}, 'menor-o-igual', ${emitExpr(cond.max, line, lex)}, ${line}))`
+    }
     if (cond.kind === 'truthy') {
       const val = emitExpr(cond.value, line, lex)
       return cond.negated ? `!__rt.truthy(${val})` : `__rt.truthy(${val})`
@@ -609,17 +653,18 @@ export function compileProgramToJit(program: Program): CompiledProgram | null {
     const r = emitExpr(cond.right, line, lex)
     const a = nextTmp()
     let b = nextTmp()
+    const finiteNumbers = `(typeof ${a} === 'number' && typeof ${b} === 'number' && Number.isFinite(${a}) && Number.isFinite(${b}))`
     if (cond.operator === 'menor') {
-      return `((${a} = ${l}), (${b} = ${r}), (typeof ${a} === 'number' && typeof ${b} === 'number') ? (${a} < ${b}) : __rt.cmp(${a}, 'menor', ${b}, ${line}))`
+      return `((${a} = ${l}), (${b} = ${r}), ${finiteNumbers} ? (${a} < ${b}) : __rt.cmp(${a}, 'menor', ${b}, ${line}))`
     }
     if (cond.operator === 'mayor') {
-      return `((${a} = ${l}), (${b} = ${r}), (typeof ${a} === 'number' && typeof ${b} === 'number') ? (${a} > ${b}) : __rt.cmp(${a}, 'mayor', ${b}, ${line}))`
+      return `((${a} = ${l}), (${b} = ${r}), ${finiteNumbers} ? (${a} > ${b}) : __rt.cmp(${a}, 'mayor', ${b}, ${line}))`
     }
     if (cond.operator === 'menor-o-igual') {
-      return `((${a} = ${l}), (${b} = ${r}), (typeof ${a} === 'number' && typeof ${b} === 'number') ? (${a} <= ${b}) : __rt.cmp(${a}, 'menor-o-igual', ${b}, ${line}))`
+      return `((${a} = ${l}), (${b} = ${r}), ${finiteNumbers} ? (${a} <= ${b}) : __rt.cmp(${a}, 'menor-o-igual', ${b}, ${line}))`
     }
     if (cond.operator === 'mayor-o-igual') {
-      return `((${a} = ${l}), (${b} = ${r}), (typeof ${a} === 'number' && typeof ${b} === 'number') ? (${a} >= ${b}) : __rt.cmp(${a}, 'mayor-o-igual', ${b}, ${line}))`
+      return `((${a} = ${l}), (${b} = ${r}), ${finiteNumbers} ? (${a} >= ${b}) : __rt.cmp(${a}, 'mayor-o-igual', ${b}, ${line}))`
     }
     if (cond.operator === 'igual') {
       return `((${a} = ${l}), (${b} = ${r}), (typeof ${a} === 'number' && typeof ${b} === 'number') ? (${a} === ${b}) : __rt.eq(${a}, ${b}))`
@@ -631,7 +676,7 @@ export function compileProgramToJit(program: Program): CompiledProgram | null {
   }
 
   const stepGuard = (line: number): string =>
-    `if (++_steps > _maxSteps) __rt.stepLimit(${line}); if ((_steps & 4095) === 0 && _maxTime !== undefined && Date.now() - _startTime > _maxTime) __rt.timeLimit(${line});`
+    `_currentLine = ${line}; if (++_steps > _maxSteps) __rt.stepLimit(${line}); if (_maxTime !== undefined && Date.now() - _startTime > _maxTime) __rt.timeLimit(${line});`
 
   const emitBody = (
     instructions: Instruction[],
@@ -672,11 +717,10 @@ export function compileProgramToJit(program: Program): CompiledProgram | null {
         case 'change': {
           const target = slotExpr(instr.name, lex)
           const idx = slotIndex.get(instr.name)!
-          let isLex = lex.has(instr.name)
-          if (!isLex) {
-            out.push(
-              `if (${target} === UNSET) __rt.missing(${JSON.stringify(instr.name)}, ${instr.line}, _snap(), ${JSON.stringify(`Antes de cambiarlo, escribe '${instr.name} es ...' o 'Guarda ${instr.name} como ...'.`)});`,
-            )
+          out.push(
+            `if (${target} === UNSET) __rt.missing(${JSON.stringify(instr.name)}, ${instr.line}, _snap(), ${JSON.stringify(`Antes de cambiarlo, escribe '${instr.name} es ...' o 'Guarda ${instr.name} como ...'.`)});`,
+          )
+          if (!lex.has(instr.name)) {
             if (possibleConstants.has(instr.name)) {
               out.push(
                 `if (_c${idx}) __rt.constErr(${JSON.stringify(instr.name)}, ${instr.line});`,
@@ -688,36 +732,37 @@ export function compileProgramToJit(program: Program): CompiledProgram | null {
           out.push(`${d} = ${emitExpr(instr.value, instr.line, lex)};`)
           if (instr.operator === 'sumar') {
             out.push(
-              `if (typeof ${target} === 'number' && typeof ${d} === 'number') { ${r} = ${target} + ${d}; if (!Number.isFinite(${r})) __rt.overflow(${instr.line}); ${target} = ${r}; } else { ${target} = __rt.calc(${target}, 'sumar', ${d}, ${instr.line}); }`,
+              `if (typeof ${target} === 'number' && typeof ${d} === 'number') { ${r} = ${target} + ${d}; if (!Number.isFinite(${r})) __rt.overflow(${instr.line}); ${target} = ${r} === 0 ? 0 : ${r}; } else { ${target} = __rt.calc(${target}, 'sumar', ${d}, ${instr.line}); }`,
             )
           } else if (instr.operator === 'restar') {
             out.push(
-              `if (typeof ${target} === 'number' && typeof ${d} === 'number') { ${r} = ${target} - ${d}; if (!Number.isFinite(${r})) __rt.overflow(${instr.line}); ${target} = ${r}; } else { ${target} = __rt.calc(${target}, 'restar', ${d}, ${instr.line}); }`,
+              `if (typeof ${target} === 'number' && typeof ${d} === 'number') { ${r} = ${target} - ${d}; if (!Number.isFinite(${r})) __rt.overflow(${instr.line}); ${target} = ${r} === 0 ? 0 : ${r}; } else { ${target} = __rt.calc(${target}, 'restar', ${d}, ${instr.line}); }`,
             )
           } else if (instr.operator === 'multiplicar') {
             out.push(
-              `if (typeof ${target} === 'number' && typeof ${d} === 'number') { ${r} = ${target} * ${d}; if (!Number.isFinite(${r})) __rt.overflow(${instr.line}); ${target} = ${r}; } else { ${target} = __rt.calc(${target}, 'multiplicar', ${d}, ${instr.line}); }`,
+              `if (typeof ${target} === 'number' && typeof ${d} === 'number') { ${r} = ${target} * ${d}; if (!Number.isFinite(${r})) __rt.overflow(${instr.line}); ${target} = ${r} === 0 ? 0 : ${r}; } else { ${target} = __rt.calc(${target}, 'multiplicar', ${d}, ${instr.line}); }`,
             )
           } else if (instr.operator === 'dividir') {
             out.push(
-              `if (typeof ${target} === 'number' && typeof ${d} === 'number' && ${d} !== 0) { ${r} = ${target} / ${d}; if (!Number.isFinite(${r})) __rt.overflow(${instr.line}); ${target} = ${r}; } else { ${target} = __rt.calc(${target}, 'dividir', ${d}, ${instr.line}); }`,
+              `if (typeof ${target} === 'number' && typeof ${d} === 'number' && ${d} !== 0) { ${r} = ${target} / ${d}; if (!Number.isFinite(${r})) __rt.overflow(${instr.line}); ${target} = ${r} === 0 ? 0 : ${r}; } else { ${target} = __rt.calc(${target}, 'dividir', ${d}, ${instr.line}); }`,
             )
           } else {
             out.push(
-              `if (typeof ${target} === 'number' && typeof ${d} === 'number' && ${d} !== 0) { ${r} = ${target} % ${d}; if (!Number.isFinite(${r})) __rt.overflow(${instr.line}); ${target} = ${r}; } else { ${target} = __rt.calc(${target}, 'modulo', ${d}, ${instr.line}); }`,
+              `if (typeof ${target} === 'number' && typeof ${d} === 'number' && ${d} !== 0) { ${r} = ${target} % ${d}; if (!Number.isFinite(${r})) __rt.overflow(${instr.line}); ${target} = ${r} === 0 ? 0 : ${r}; } else { ${target} = __rt.calc(${target}, 'modulo', ${d}, ${instr.line}); }`,
             )
           }
           break
         }
         case 'append': {
           const target = slotExpr(instr.name, lex)
-          if (!lex.has(instr.name)) {
+          if (possibleConstants.has(instr.name)) out.push(`if (_c${slotIndex.get(instr.name)!}) __rt.constErr(${JSON.stringify(instr.name)}, ${instr.line});`)
+          {
             out.push(
               `if (${target} === UNSET) __rt.missing(${JSON.stringify(instr.name)}, ${instr.line}, _snap(), ${JSON.stringify(`Antes de añadir elementos, escribe 'Guarda ${instr.name} como una lista vacía'.`)});`,
             )
           }
           let valTmp = nextTmp()
-          out.push(`${valTmp} = ${emitExpr(instr.value, instr.line, lex)};`)
+          out.push(`${valTmp} = __rt.markShared(${emitExpr(instr.value, instr.line, lex)}, _sh);`)
           out.push(
             `if (Array.isArray(${target}) && ${target}.length < ${MAX_LIST_ITEMS} && !_sh.has(${target})) { ${target}.push(${valTmp}); } else { ${target} = __rt.append(${target}, ${JSON.stringify(instr.name)}, ${valTmp}, ${instr.line}, _sh); }`,
           )
@@ -725,11 +770,15 @@ export function compileProgramToJit(program: Program): CompiledProgram | null {
         }
         case 'remove': {
           const target = slotExpr(instr.name, lex)
-          if (!lex.has(instr.name)) {
+          if (possibleConstants.has(instr.name)) out.push(`if (_c${slotIndex.get(instr.name)!}) __rt.constErr(${JSON.stringify(instr.name)}, ${instr.line});`)
+          {
             out.push(
               `if (${target} === UNSET) __rt.missing(${JSON.stringify(instr.name)}, ${instr.line}, _snap());`,
             )
           }
+          // primero comprobamos la colección y luego evaluamos qué quitar, igual que
+          // en el intérprete; así no cambiamos el orden de efectos ni errores.
+          out.push(`__rt.assertListForRemove(${target}, ${JSON.stringify(instr.name)}, ${instr.line});`)
           out.push(
             `${target} = __rt.remove(${target}, ${JSON.stringify(instr.name)}, ${emitExpr(instr.value, instr.line, lex)}, ${instr.line});`,
           )
@@ -737,31 +786,45 @@ export function compileProgramToJit(program: Program): CompiledProgram | null {
         }
         case 'add-field': {
           const target = slotExpr(instr.name, lex)
-          if (!lex.has(instr.name)) {
+          if (possibleConstants.has(instr.name)) out.push(`if (_c${slotIndex.get(instr.name)!}) __rt.constErr(${JSON.stringify(instr.name)}, ${instr.line});`)
+          {
             out.push(
               `if (${target} === UNSET) __rt.missing(${JSON.stringify(instr.name)}, ${instr.line}, _snap(), ${JSON.stringify(`Antes de añadir un campo, escribe 'Guarda ${instr.name} como un objeto con ...'.`)});`,
             )
           }
           out.push(
-            `${target} = __rt.addField(${target}, ${JSON.stringify(instr.name)}, ${JSON.stringify(instr.field)}, ${emitExpr(instr.value, instr.line, lex)}, ${instr.line});`,
+            `${target} = __rt.addField(${target}, ${JSON.stringify(instr.name)}, ${JSON.stringify(instr.field)}, __rt.markShared(${emitExpr(instr.value, instr.line, lex)}, _sh), ${instr.line});`,
           )
           break
         }
         case 'set-field': {
           const target = slotExpr(instr.name, lex)
-          if (!lex.has(instr.name)) {
+          if (possibleConstants.has(instr.name)) out.push(`if (_c${slotIndex.get(instr.name)!}) __rt.constErr(${JSON.stringify(instr.name)}, ${instr.line});`)
+          {
             out.push(
               `if (${target} === UNSET) __rt.missing(${JSON.stringify(instr.name)}, ${instr.line}, _snap(), ${JSON.stringify(`Antes de actualizarlo, escribe 'Guarda ${instr.name} como un objeto con ...'.`)});`,
             )
           }
           out.push(
-            `${target} = __rt.setField(${target}, ${JSON.stringify(instr.name)}, ${JSON.stringify(instr.field)}, ${emitExpr(instr.value, instr.line, lex)}, ${instr.line});`,
+            `${target} = __rt.setField(${target}, ${JSON.stringify(instr.name)}, ${JSON.stringify(instr.field)}, __rt.markShared(${emitExpr(instr.value, instr.line, lex)}, _sh), ${instr.line});`,
+          )
+          break
+        }
+        case 'set-index': {
+          const target = slotExpr(instr.name, lex)
+          if (possibleConstants.has(instr.name)) out.push(`if (_c${slotIndex.get(instr.name)!}) __rt.constErr(${JSON.stringify(instr.name)}, ${instr.line});`)
+          out.push(
+            `if (${target} === UNSET) __rt.missing(${JSON.stringify(instr.name)}, ${instr.line}, _snap(), ${JSON.stringify(`Antes de actualizar elementos, escribe 'Guarda ${instr.name} como una lista'.`)});`,
+          )
+          out.push(
+            `${target} = __rt.setIndex(${target}, ${JSON.stringify(instr.name)}, () => ${emitExpr(instr.position, instr.line, lex)}, () => __rt.markShared(${emitExpr(instr.value, instr.line, lex)}, _sh), ${instr.line});`,
           )
           break
         }
         case 'remove-field': {
           const target = slotExpr(instr.name, lex)
-          if (!lex.has(instr.name)) {
+          if (possibleConstants.has(instr.name)) out.push(`if (_c${slotIndex.get(instr.name)!}) __rt.constErr(${JSON.stringify(instr.name)}, ${instr.line});`)
+          {
             out.push(
               `if (${target} === UNSET) __rt.missing(${JSON.stringify(instr.name)}, ${instr.line}, _snap(), ${JSON.stringify(`Antes de eliminar un campo, escribe 'Guarda ${instr.name} como un objeto con ...'.`)});`,
             )
@@ -772,10 +835,14 @@ export function compileProgramToJit(program: Program): CompiledProgram | null {
           break
         }
         case 'call': {
-          const target = fnByName.get(instr.name)!
+          const target = fnByName.get(instr.name)
           const args = instr.arguments
             .map((a) => `__rt.markShared(${emitExpr(a, instr.line, lex)}, _sh)`)
             .join(', ')
+          if (!target || target.def.parameters.length !== instr.arguments.length) {
+            out.push(`__rt.invalidCall(${JSON.stringify(instr.name)}, ${target ? target.def.parameters.length : 'null'}, [${args}], ${instr.line});`)
+            break
+          }
           const prefix = args ? `${args}, ` : ''
           out.push(`f${target.index}(${prefix}${instr.line}, false);`)
           break
@@ -828,6 +895,7 @@ export function compileProgramToJit(program: Program): CompiledProgram | null {
             `${n} = __rt.assertRepeat(${emitExpr(instr.times, instr.line, lex)}, ${instr.line});`,
           )
           out.push(`for (${i} = 0; ${i} < ${n}; ${i} += 1) {`)
+          out.push(stepGuard(instr.line))
           out.push(emitBody(instr.body, lex, inFunction))
           out.push(`}`)
           break
@@ -840,6 +908,7 @@ export function compileProgramToJit(program: Program): CompiledProgram | null {
           const i = nextTmp()
           const saved = nextTmp()
           const target = slotExpr(instr.itemName, lex)
+          if (possibleConstants.has(instr.itemName)) out.push(`if (_c${slotIndex.get(instr.itemName)!}) __rt.constErr(${JSON.stringify(instr.itemName)}, ${instr.line});`)
           out.push(`${fromV} = ${emitExpr(instr.from, instr.line, lex)};`)
           out.push(`${toV} = ${emitExpr(instr.to, instr.line, lex)};`)
           out.push(
@@ -849,6 +918,7 @@ export function compileProgramToJit(program: Program): CompiledProgram | null {
           out.push(`${saved} = ${target};`)
           out.push(`try {`)
           out.push(`for (${i} = 0; ${i} < ${totalV}; ${i} += 1) {`)
+          out.push(stepGuard(instr.line))
           out.push(`${target} = ${fromV} + ${i} * ${stepV};`)
           out.push(emitBody(instr.body, lex, inFunction))
           out.push(`}`)
@@ -861,32 +931,16 @@ export function compileProgramToJit(program: Program): CompiledProgram | null {
           const i = nextTmp()
           const saved = nextTmp()
           const target = slotExpr(instr.itemName, lex)
-          const bodyCanMutate = (list: Instruction[]): boolean =>
-            list.some(
-              (ins) =>
-                ins.kind === 'append' ||
-                ins.kind === 'remove' ||
-                ins.kind === 'call' ||
-                (ins.kind === 'condition' &&
-                  (bodyCanMutate(ins.body) || bodyCanMutate(ins.otherwise))) ||
-                ((ins.kind === 'repeat' ||
-                  ins.kind === 'while' ||
-                  ins.kind === 'for-each' ||
-                  ins.kind === 'range-loop') &&
-                  bodyCanMutate(ins.body)),
-            )
+          if (possibleConstants.has(instr.itemName)) out.push(`if (_c${slotIndex.get(instr.itemName)!}) __rt.constErr(${JSON.stringify(instr.itemName)}, ${instr.line});`)
+          // copiamos la lista antes de iterar: un callback puede mutarla aunque
+          // el cuerpo parezca no tocarla.
           const srcExpr = emitExpr(instr.source, instr.line, lex)
-          if (bodyCanMutate(instr.body)) {
-            out.push(`${itemsV} = __rt.assertList(${srcExpr}, ${instr.line});`)
-          } else {
-            out.push(
-              `${itemsV} = ${srcExpr}; if (!Array.isArray(${itemsV})) __rt.assertList(${itemsV}, ${instr.line});`,
-            )
-          }
+          out.push(`${itemsV} = __rt.assertList(${srcExpr}, ${instr.line});`)
           out.push(`${lenV} = ${itemsV}.length;`)
           out.push(`${saved} = ${target};`)
           out.push(`try {`)
           out.push(`for (${i} = 0; ${i} < ${lenV}; ${i} += 1) {`)
+          out.push(stepGuard(instr.line))
           out.push(`${target} = ${itemsV}[${i}];`)
           out.push(emitBody(instr.body, lex, inFunction))
           out.push(`}`)
@@ -897,6 +951,7 @@ export function compileProgramToJit(program: Program): CompiledProgram | null {
           const iter = nextTmp()
           out.push(`${iter} = 0;`)
           out.push(`while (${emitCond(instr.condition, instr.line, lex)}) {`)
+          out.push(stepGuard(instr.line))
           out.push(
             `if (++${iter} > ${MAX_WHILE_ITERATIONS}) __rt.whileLimit(${instr.line});`,
           )
@@ -925,6 +980,9 @@ export function compileProgramToJit(program: Program): CompiledProgram | null {
           out.push(`} catch (${errVar}) {`)
           out.push(`if (__rt.isSandboxError(${errVar})) throw ${errVar};`)
           if (target) {
+            const errorSlot = instr.errorName ? slotIndex.get(instr.errorName) : undefined
+            if (errorSlot !== undefined && possibleConstants.has(instr.errorName!))
+              out.push(`if (_c${errorSlot}) __rt.constErr(${JSON.stringify(instr.errorName)}, ${instr.line});`)
             out.push(`${saved} = ${target};`)
             out.push(`${target} = __rt.errorMessage(${errVar});`)
             out.push(`try {`)
@@ -958,6 +1016,14 @@ export function compileProgramToJit(program: Program): CompiledProgram | null {
         })
       }
     })
+    // las escrituras anidadas se restauran por marco; las de la tarea exterior
+    // siguen visibles al volver, igual que en el intérprete.
+    const savedStores = [...(fnStoredNames.get(fn.name) ?? [])]
+      .filter((name) => !lex.has(name) && !fn.parameters.includes(name))
+      .map((name, i) => ({ slot: `v${slotIndex.get(name)!}`, save: `_ss${fnIdx}_${i}` }))
+    const savedConstants = [...(fnStoredNames.get(fn.name) ?? [])]
+      .filter((name) => possibleConstants.has(name))
+      .map((name, i) => ({ flag: `_c${slotIndex.get(name)!}`, save: `_sc${fnIdx}_${i}` }))
     const prevTmp = tmpId
     tmpId = 0
     const bodyCode = emitBody(fn.body, lex, true)
@@ -979,6 +1045,8 @@ export function compileProgramToJit(program: Program): CompiledProgram | null {
     for (const s of savedVars) {
       lines.push(`const ${s.save} = ${s.slot}; ${s.slot} = ${s.param};`)
     }
+    for (const s of savedStores) lines.push(`const ${s.save} = ${s.slot};`)
+    for (const s of savedConstants) lines.push(`const ${s.save} = ${s.flag};`)
     if (fnLocalDecl) lines.push(fnLocalDecl)
     if (fnTempDecl) lines.push(fnTempDecl)
     lines.push(`try {`)
@@ -990,6 +1058,8 @@ export function compileProgramToJit(program: Program): CompiledProgram | null {
     lines.push(`} finally {`)
     lines.push(`_depth -= 1;`)
     for (const s of savedVars) lines.push(`${s.slot} = ${s.save};`)
+    for (const s of savedStores) lines.push(`if (_depth > 0) ${s.slot} = ${s.save};`)
+    for (const s of savedConstants) lines.push(`${s.flag} = ${s.save};`)
     lines.push(`}`)
     lines.push(`}`)
     fnCodes.push(lines.join('\n'))
@@ -1024,25 +1094,32 @@ export function compileProgramToJit(program: Program): CompiledProgram | null {
     'const _startTime = __rt.startTime;',
     'let _steps = 0;',
     'let _depth = 0;',
+    'let _currentLine = 1;',
     slotDecls,
     constDecls,
     tempDecls,
     `function _snap() { ${snapBody} }`,
     ...fnCodes,
+    'try {',
     mainBody,
-    '__rt.syncMemory(_snap());',
+    '} finally {',
+    '  try { __rt.syncMemory(_snap()); }',
+    '  finally { if (_maxTime !== undefined && Date.now() - _startTime > _maxTime) __rt.timeLimit(_currentLine); }',
+    '}',
   ].join('\n')
 
-  const compiledFn = new Function('__rt', source) as (
-    rt: JitRuntimeHelpers,
-  ) => void
-  const unit: CompiledProgram = { fn: compiledFn, slotNames }
+  let compiledFn: (rt: JitRuntimeHelpers) => void
+  try {
+    compiledFn = new Function('__rt', source) as (rt: JitRuntimeHelpers) => void
+  } catch (error) {
+    if (error instanceof EvalError) return null
+    throw error
+  }
+  const unit: CompiledProgram = { fn: compiledFn, slotNames, literals }
   compiledCache.set(program, unit)
-  // console.log('JIT compilado:', slotNames.length, 'slots') // quitar dsp
   return unit
 }
 
-// valuesEqual, cloneRecord, readField y convertJsonValue movidos a shared.ts pq eran un copia y pega de runtime.ts
 
 function buildMemoryMap(
   slotNames: string[],
@@ -1057,188 +1134,14 @@ function buildMemoryMap(
   }
   return mem
 }
-function renderTemplateWithMemory(
-  text: string,
-  memory: ReadonlyMap<string, IsmaValue>,
-  line: number,
-): string {
-  const unquoted =
-    (text.startsWith('"') && text.endsWith('"')) ||
-    (text.startsWith('“') && text.endsWith('”'))
-      ? text.slice(1, -1)
-      : text
-
-  if (unquoted.includes('{')) {
-    return unquoted.replace(/\{([^{}]+)\}/g, (_full, inner: string) => {
-      const trimmed = inner.trim()
-      const dotMatch = trimmed.match(/^([^.]+)\.([^.]+)$/)
-      if (dotMatch) {
-        const objName = normalizeMemoryName(dotMatch[1])
-        if (!memory.has(objName))
-          throw new IsmaError(`Todavía no has guardado '${objName}'.`, { line })
-        return displayValue(
-          readField(memory.get(objName) as IsmaValue, dotMatch[2].trim(), line),
-        )
-      }
-      let fieldMatch = normalizeText(trimmed).match(/^el campo (.+) de (.+)$/)
-      if (fieldMatch) {
-        const name = normalizeMemoryName(fieldMatch[2])
-        if (!memory.has(name))
-          throw new IsmaError(`Todavía no has guardado '${name}'.`, { line })
-        return displayValue(
-          readField(memory.get(name) as IsmaValue, fieldMatch[1], line),
-        )
-      }
-      const exact = normalizeMemoryName(trimmed)
-      if (memory.has(exact)) return displayValue(memory.get(exact) as IsmaValue)
-      throw new IsmaError(`Todavía no has guardado '${exact}'.`, { line })
-    })
-  }
-
-  const exactName = normalizeMemoryName(unquoted)
-  if (memory.has(exactName))
-    return displayValue(memory.get(exactName) as IsmaValue)
-
-  const norm = normalizeText(unquoted)
-  const fieldMatch = norm.match(/^el campo (.+) de (.+)$/)
-  if (fieldMatch) {
-    let name = normalizeMemoryName(fieldMatch[2])
-    if (!memory.has(name))
-      throw new IsmaError(`Todavía no has guardado '${name}'.`, { line })
-    return displayValue(
-      readField(memory.get(name) as IsmaValue, fieldMatch[1], line),
-    )
-  }
-  const keysMatch = norm.match(/^los campos de (.+)$/)
-  if (keysMatch) {
-    let name = normalizeMemoryName(keysMatch[1])
-    if (!memory.has(name))
-      throw new IsmaError(`Todavía no has guardado '${name}'.`, { line })
-    const value = memory.get(name) as IsmaValue
-    if (value === null || Array.isArray(value) || typeof value !== 'object') {
-      throw new IsmaError(`'${name}' no es un objeto con campos.`, { line })
-    }
-    return displayValue(Object.keys(value))
-  }
-  let fieldCountMatch = norm.match(
-    /^(?:cuant(?:os|as) campos hay en|(?:la |el )?(?:cantidad|numero) de campos (?:de|en)) (.+)$/,
-  )
-  if (fieldCountMatch) {
-    const name = normalizeMemoryName(fieldCountMatch[1])
-    if (!memory.has(name))
-      throw new IsmaError(`Todavía no has guardado '${name}'.`, { line })
-    const value = memory.get(name) as IsmaValue
-    if (value === null || Array.isArray(value) || typeof value !== 'object') {
-      throw new IsmaError(`'${name}' no es un objeto con campos.`, { line })
-    }
-    return String(Object.keys(value).length)
-  }
-  const firstItemMatch = norm.match(
-    /^(?:el )?primer(?:o)?(?: elemento)? de (.+)$/,
-  )
-  if (firstItemMatch) {
-    const name = normalizeMemoryName(firstItemMatch[1])
-    if (!memory.has(name))
-      throw new IsmaError(`Todavía no has guardado '${name}'.`, { line })
-    const value = memory.get(name) as IsmaValue
-    if (!Array.isArray(value))
-      throw new IsmaError(`'${name}' no es una lista.`, { line })
-    if (value.length === 0)
-      throw new IsmaError(
-        'La lista está vacía y no tiene elementos para leer.',
-        { line },
-      )
-    return displayValue(value[0])
-  }
-  const lastItemMatch = norm.match(/^(?:el )?ultimo(?: elemento)? de (.+)$/)
-  if (lastItemMatch) {
-    const name = normalizeMemoryName(lastItemMatch[1])
-    if (!memory.has(name))
-      throw new IsmaError(`Todavía no has guardado '${name}'.`, { line })
-    const value = memory.get(name) as IsmaValue
-    if (!Array.isArray(value))
-      throw new IsmaError(`'${name}' no es una lista.`, { line })
-    if (value.length === 0)
-      throw new IsmaError(
-        'La lista está vacía y no tiene elementos para leer.',
-        { line },
-      )
-    return displayValue(value[value.length - 1])
-  }
-  const indexItemMatch = norm.match(/^el elemento (.+?) de (.+)$/)
-  if (indexItemMatch) {
-    let positionSource = indexItemMatch[1].trim()
-    const name = normalizeMemoryName(indexItemMatch[2])
-    if (!memory.has(name))
-      throw new IsmaError(`Todavía no has guardado '${name}'.`, { line })
-    const value = memory.get(name) as IsmaValue
-    if (!Array.isArray(value))
-      throw new IsmaError(`'${name}' no es una lista.`, { line })
-    if (value.length === 0)
-      throw new IsmaError(
-        'La lista está vacía y no tiene elementos para leer.',
-        { line },
-      )
-    let rawIndex: IsmaValue
-    if (/^-?\d+(?:[.,]\d+)?$/.test(positionSource)) {
-      rawIndex = Number(positionSource.replace(',', '.'))
-    } else {
-      const explicitRef = positionSource.match(
-        /^(?:el valor de|lo guardado como) (.+)$/,
-      )
-      const positionName = normalizeMemoryName(
-        explicitRef ? explicitRef[1] : positionSource,
-      )
-      if (!memory.has(positionName))
-        throw new IsmaError(`Todavía no has guardado '${positionName}'.`, {
-          line,
-        })
-      rawIndex = memory.get(positionName) as IsmaValue
-    }
-    if (
-      typeof rawIndex !== 'number' ||
-      !Number.isInteger(rawIndex) ||
-      rawIndex < 1
-    ) {
-      throw new IsmaError(
-        'La posición de un elemento debe ser un número entero a partir de 1.',
-        { line },
-      )
-    }
-    if (rawIndex > value.length) {
-      throw new IsmaError(
-        `La lista solo tiene ${value.length} ${value.length === 1 ? 'elemento' : 'elementos'}; no existe la posición ${rawIndex}.`,
-        { line },
-      )
-    }
-    return displayValue(value[rawIndex - 1])
-  }
-  const countMatch = norm.match(
-    /^(?:cuant(?:os|as) (?:elementos|cosas) hay en|(?:la |el )?(?:cantidad|numero) de elementos? (?:de|en)) (.+)$/,
-  )
-  if (countMatch) {
-    const name = normalizeMemoryName(countMatch[1])
-    if (!memory.has(name))
-      throw new IsmaError(`Todavía no has guardado '${name}'.`, { line })
-    const value = memory.get(name) as IsmaValue
-    if (!Array.isArray(value))
-      throw new IsmaError(`'${name}' no es una lista.`, { line })
-    return String(value.length)
-  }
-
-  const marker = /(?:lo que guardaste como|el valor de)\s+([\p{L}\p{N}_ -]+)$/iu
-  const match = unquoted.match(marker)
-  if (!match) return unquoted
-  const name = normalizeMemoryName(match[1])
-  if (!memory.has(name))
-    throw new IsmaError(`Todavía no has guardado '${name}'.`, { line })
-  return `${unquoted.slice(0, match.index)}${displayValue(memory.get(name) as IsmaValue)}`.trimEnd()
-}
-
 export function executeProgramJit(
   program: Program,
   options: JitRunOptions = {},
 ): ExecutionResult | null {
+  return withFormatTimeLimit(options.maxTimeMs, () => executeProgramJitInner(program, options))
+}
+
+function executeProgramJitInner(program: Program, options: JitRunOptions): ExecutionResult | null {
   const unit = compileProgramToJit(program)
   if (!unit) return null
 
@@ -1254,12 +1157,27 @@ export function executeProgramJit(
   )
   const shared = new WeakSet<IsmaValue[]>()
   if (options.initialMemory) {
-    for (const v of options.initialMemory.values()) {
-      if (Array.isArray(v)) shared.add(v)
+    const pending: IsmaValue[] = [...options.initialMemory.values()]
+    const seen = new WeakSet<object>()
+    let visited = 0
+    const started = Date.now()
+    while (pending.length) {
+      if (++visited > 1_000_000) throw new IsmaJitSandboxError('La memoria inicial supera el límite seguro de valores.')
+      if (options.maxTimeMs !== undefined && (visited & 255) === 0 && Date.now() - started > options.maxTimeMs)
+        throw new IsmaJitSandboxError('El programa superó el tiempo máximo al preparar la memoria inicial.')
+      const value = pending.pop()!
+      if (value === null || typeof value !== 'object' || seen.has(value)) continue
+      seen.add(value)
+      if (Array.isArray(value)) shared.add(value)
+      const children = Object.values(value)
+      if (visited + pending.length + children.length > 1_000_000)
+        throw new IsmaJitSandboxError('La memoria inicial supera el límite seguro de valores.')
+      for (const child of children) pending.push(child)
     }
   }
 
   const rt: JitRuntimeHelpers = {
+    literals: unit.literals,
     UNSET,
     initValues,
     maxSteps,
@@ -1287,13 +1205,13 @@ export function executeProgramJit(
       )
     },
     depthLimit(line) {
-      throw new IsmaError(
+      throw new IsmaJitSandboxError(
         `Se alcanzó el límite seguro de ${MAX_CALL_DEPTH} llamadas de tareas anidadas.`,
         { line },
       )
     },
     whileLimit(line) {
-      throw new IsmaError(
+      throw new IsmaJitSandboxError(
         `El bucle 'Mientras' superó el límite seguro de ${MAX_WHILE_ITERATIONS} vueltas.`,
         {
           line,
@@ -1302,13 +1220,13 @@ export function executeProgramJit(
       )
     },
     repeatLimit(line) {
-      throw new IsmaError(
+      throw new IsmaJitSandboxError(
         'La repetición supera el límite seguro de 100000 veces.',
         { line },
       )
     },
     rangeLimit(line) {
-      throw new IsmaError(
+      throw new IsmaJitSandboxError(
         `El conteo supera el límite seguro de ${MAX_WHILE_ITERATIONS} pasos.`,
         { line },
       )
@@ -1321,6 +1239,10 @@ export function executeProgramJit(
         : (defaultHint ??
           `Antes de usarlo, escribe '${name} es ...' o 'Guarda ${name} como ...'.`)
       throw new IsmaError(`Todavía no has guardado '${name}'.`, { line, hint })
+    },
+    invalidCall(name, expected, args, line) {
+      if (expected === null) throw new IsmaError(`No existe la tarea '${name}'.`, { line })
+      throw new IsmaError(`La tarea '${name}' necesita ${expected} argumento${expected === 1 ? '' : 's'}, pero recibió ${args.length}.`, { line })
     },
     constErr(name, line) {
       throw new IsmaError(`No puedes modificar la constante '${name}'.`, {
@@ -1338,100 +1260,11 @@ export function executeProgramJit(
       throw new IsmaError('No puedo dividir entre cero.', { line })
     },
     calc(left, op, right, line) {
-      if (typeof left !== 'number' || typeof right !== 'number') {
-        throw new IsmaError('Para hacer cálculos necesito números.', { line })
-      }
-      if ((op === 'dividir' || op === 'modulo') && right === 0) {
-        throw new IsmaError('No puedo dividir entre cero.', { line })
-      }
-      let res: number
-      if (op === 'sumar') res = left + right
-      else if (op === 'restar') res = left - right
-      else if (op === 'multiplicar') res = left * right
-      else if (op === 'modulo') res = left % right
-      else res = left / right
-      if (!Number.isFinite(res)) {
-        throw new IsmaError(
-          'El cálculo produce un número fuera del límite permitido.',
-          { line },
-        )
-      }
-      return res
+      return calculate(left, op, right, line)
     },
     eq: valuesEqual,
     cmp(left, operator, right, line) {
-      if (operator === 'esta-vacio' || operator === 'no-esta-vacio') {
-        let empty = false
-        if (left === null) empty = true
-        else if (typeof left === 'string') empty = left.trim().length === 0
-        else if (Array.isArray(left)) empty = left.length === 0
-        else if (typeof left === 'object')
-          empty = Object.keys(left).length === 0
-        return operator === 'esta-vacio' ? empty : !empty
-      }
-      if (operator === 'empieza-por' || operator === 'termina-en') {
-        if (typeof left !== 'string' || typeof right !== 'string') {
-          throw new IsmaError(
-            'Para comprobar cómo empieza o termina un texto necesito dos textos.',
-            { line },
-          )
-        }
-        const a = normalizeText(left)
-        const b = normalizeText(right)
-        return operator === 'empieza-por' ? a.startsWith(b) : a.endsWith(b)
-      }
-      if (operator === 'tiene-campo' || operator === 'no-tiene-campo') {
-        if (left === null || Array.isArray(left) || typeof left !== 'object') {
-          throw new IsmaError('Solo un objeto puede tener campos.', { line })
-        }
-        if (typeof right !== 'string')
-          throw new IsmaError('El nombre del campo debe ser un texto.', {
-            line,
-          })
-        const target = normalizeText(right)
-        let hasField =
-          Object.hasOwn(left, right) ||
-          Object.keys(left).some((k) => normalizeText(k) === target)
-        return operator === 'tiene-campo' ? hasField : !hasField
-      }
-      if (operator === 'contiene' || operator === 'no-contiene') {
-        if (Array.isArray(left)) {
-          const contains = left.some((v) => valuesEqual(v, right))
-          return operator === 'contiene' ? contains : !contains
-        }
-        if (typeof left === 'string') {
-          if (typeof right !== 'string') {
-            throw new IsmaError(
-              'Para comprobar si un texto contiene otro necesito texto.',
-              { line },
-            )
-          }
-          const contains = normalizeText(left).includes(normalizeText(right))
-          return operator === 'contiene' ? contains : !contains
-        }
-        throw new IsmaError(
-          'Solo una lista o un texto pueden contener elementos.',
-          { line },
-        )
-      }
-      if (
-        operator === 'mayor' ||
-        operator === 'menor' ||
-        operator === 'mayor-o-igual' ||
-        operator === 'menor-o-igual'
-      ) {
-        if (typeof left !== 'number' || typeof right !== 'number') {
-          throw new IsmaError('Para comparar tamaños necesito dos números.', {
-            line,
-          })
-        }
-        if (operator === 'mayor') return left > right
-        if (operator === 'menor') return left < right
-        if (operator === 'mayor-o-igual') return left >= right
-        return left <= right
-      }
-      const equal = valuesEqual(left, right)
-      return operator === 'igual' ? equal : !equal
+      return compareValues(left, operator, right, line)
     },
     truthy(value) {
       return (
@@ -1461,14 +1294,7 @@ export function executeProgramJit(
     },
     renderText(template, line, values) {
       const mem = buildMemoryMap(unit.slotNames, values, options.initialMemory)
-      const rendered = renderTemplateWithMemory(template, mem, line)
-      if (rendered.length > MAX_STRING_LENGTH) {
-        throw new IsmaJitSandboxError(
-          `El texto supera el límite seguro de ${MAX_STRING_LENGTH} caracteres.`,
-          { line },
-        )
-      }
-      return rendered
+      return renderTextWithMemory(template, mem, line)
     },
     makeObj(entries) {
       const obj: Record<string, IsmaValue> = Object.create(null) as Record<
@@ -1479,6 +1305,18 @@ export function executeProgramJit(
         obj[k] = v
       }
       return obj
+    },
+    objectKey(value, line) {
+      if (typeof value !== 'string') throw new IsmaError('La clave de un objeto debe ser texto.', { line })
+      return normalizeText(value)
+    },
+    assertObjectKey(target, key, line) {
+      if (Object.hasOwn(target, key)) throw new IsmaError('El objeto repite un campo.', { line })
+    },
+    objectSet(target, key, value, line) {
+      if (Object.hasOwn(target, key)) throw new IsmaError('El objeto repite un campo.', { line })
+      target[key] = value
+      return target
     },
     readField: readField,
     addField(current, name, field, val, line) {
@@ -1500,7 +1338,7 @@ export function executeProgramJit(
         )
       }
       if (keys.length >= MAX_OBJECT_FIELDS) {
-        throw new IsmaError(
+        throw new IsmaJitSandboxError(
           `El objeto '${name}' ha alcanzado el límite de ${MAX_OBJECT_FIELDS} campos.`,
           { line },
         )
@@ -1517,9 +1355,9 @@ export function executeProgramJit(
       ) {
         throw new IsmaError(`'${name}' no es un objeto con campos.`, { line })
       }
-      const matches = Object.keys(current).filter(
-        (k) => normalizeText(k) === normalizeText(field),
-      )
+      const matches = Object.hasOwn(current, field)
+        ? [field]
+        : Object.keys(current).filter((k) => normalizeText(k) === normalizeText(field))
       if (matches.length === 0) {
         throw new IsmaError(
           `El objeto '${name}' no tiene el campo '${field}'.`,
@@ -1539,6 +1377,33 @@ export function executeProgramJit(
       updated[matches[0]] = val
       return updated
     },
+    setIndex(current, name, getPosition, getValue, line) {
+      if (!Array.isArray(current))
+        throw new IsmaError(`'${name}' no es una lista.`, { line })
+      if (current.length === 0)
+        throw new IsmaError(
+          `La lista '${name}' está vacía y no tiene elementos para actualizar.`,
+          { line },
+        )
+      const position = getPosition()
+      if (
+        typeof position !== 'number' ||
+        !Number.isInteger(position) ||
+        position < 1
+      )
+        throw new IsmaError(
+          'La posición de un elemento debe ser un número entero a partir de 1.',
+          { line },
+        )
+      if (position > current.length)
+        throw new IsmaError(
+          `La lista solo tiene ${current.length} ${current.length === 1 ? 'elemento' : 'elementos'}; no existe la posición ${position}.`,
+          { line },
+        )
+      const updated = [...current]
+      updated[position - 1] = getValue()
+      return updated
+    },
     removeField(current, name, field, line) {
       if (
         current === null ||
@@ -1547,9 +1412,9 @@ export function executeProgramJit(
       ) {
         throw new IsmaError(`'${name}' no es un objeto con campos.`, { line })
       }
-      const matches = Object.keys(current).filter(
-        (k) => normalizeText(k) === normalizeText(field),
-      )
+      const matches = Object.hasOwn(current, field)
+        ? [field]
+        : Object.keys(current).filter((k) => normalizeText(k) === normalizeText(field))
       if (matches.length === 0) {
         throw new IsmaError(
           `El objeto '${name}' no tiene el campo '${field}'.`,
@@ -1624,15 +1489,7 @@ export function executeProgramJit(
       return Object.keys(value)
     },
     randNum(min, max, line) {
-      if (typeof min !== 'number' || typeof max !== 'number') {
-        throw new IsmaError(
-          'Para elegir un número al azar necesito dos números.',
-          { line },
-        )
-      }
-      let low = Math.ceil(Math.min(min, max))
-      const high = Math.floor(Math.max(min, max))
-      return Math.floor(Math.random() * (high - low + 1)) + low
+      return randomInteger(min, max, line)
     },
     randItem(source, line) {
       if (!Array.isArray(source))
@@ -1655,16 +1512,16 @@ export function executeProgramJit(
       if (op === 'redondear') {
         if (typeof value !== 'number')
           throw new IsmaError('Solo puedo redondear números.', { line })
-        return Math.round(value)
+        return Math.round(value) === 0 ? 0 : Math.round(value)
       }
-      if (typeof value === 'string') return value.length
+      if (typeof value === 'string') return countTextGraphemes(value)
       if (Array.isArray(value)) return value.length
       if (value !== null && typeof value === 'object')
         return Object.keys(value).length
       return displayValue(value).length
     },
     toJson(value, line) {
-      const text = JSON.stringify(value)
+      const text = boundedJsonStringify(value)
       if (text.length > MAX_STRING_LENGTH) {
         throw new IsmaJitSandboxError(
           `El JSON generado supera el límite seguro de ${MAX_STRING_LENGTH} caracteres.`,
@@ -1676,18 +1533,12 @@ export function executeProgramJit(
     fromJson(value, line) {
       if (typeof value !== 'string')
         throw new IsmaError('Para leer JSON necesito un texto.', { line })
-      let parsed: unknown
-      try {
-        parsed = JSON.parse(value)
-      } catch {
-        throw new IsmaError('El archivo no contiene JSON válido.', { line })
-      }
-      return convertJsonValue(parsed, line)
+      return parseJson(value, line)
     },
     append(current, name, val, line, sharedSet) {
       if (Array.isArray(current)) {
         if (current.length >= MAX_LIST_ITEMS) {
-          throw new IsmaError(
+          throw new IsmaJitSandboxError(
             `La lista '${name}' ha alcanzado el límite de ${MAX_LIST_ITEMS} elementos.`,
             { line },
           )
@@ -1701,6 +1552,10 @@ export function executeProgramJit(
         return current
       }
       return rt.calc(current, 'sumar', val, line)
+    },
+    assertListForRemove(current, name, line) {
+      if (!Array.isArray(current))
+        throw new IsmaError(`'${name}' no es una lista.`, { line })
     },
     remove(current, name, val, line) {
       if (!Array.isArray(current))
@@ -1717,16 +1572,16 @@ export function executeProgramJit(
       if (
         typeof from !== 'number' ||
         typeof to !== 'number' ||
-        !Number.isInteger(from) ||
-        !Number.isInteger(to)
+        !Number.isSafeInteger(from) ||
+        !Number.isSafeInteger(to)
       ) {
-        throw new IsmaError('Para contar necesito dos números enteros.', {
+        throw new IsmaError('Para contar necesito dos números enteros seguros.', {
           line,
         })
       }
       const total = Math.abs(to - from) + 1
       if (total > MAX_WHILE_ITERATIONS) {
-        throw new IsmaError(
+        throw new IsmaJitSandboxError(
           `El conteo supera el límite seguro de ${MAX_WHILE_ITERATIONS} pasos.`,
           { line },
         )
@@ -1741,7 +1596,7 @@ export function executeProgramJit(
         )
       }
       if (times > 100_000) {
-        throw new IsmaError(
+        throw new IsmaJitSandboxError(
           'La repetición supera el límite seguro de 100000 veces.',
           { line },
         )
@@ -1769,14 +1624,12 @@ export function executeProgramJit(
       throw new IsmaError(displayValue(val), { line })
     },
     isSandboxError(err) {
-      return err instanceof IsmaJitSandboxError
+      return err instanceof IsmaSandboxError
     },
     errorMessage(err) {
       return err instanceof IsmaError
         ? err.message
-        : err instanceof Error
-          ? err.message
-          : String(err)
+        : 'Ha ocurrido un error interno.'
     },
     rangeMatchCheck(subject, min, max, line) {
       if (typeof min !== 'number' || typeof max !== 'number') {
@@ -1801,5 +1654,5 @@ export function executeProgramJit(
   }
 
   unit.fn(rt)
-  return { output, memory: outMemory }
+  return { engineUsed: 'jit', output, memory: outMemory }
 }

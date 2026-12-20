@@ -1,5 +1,5 @@
 import { IsmaError } from './errors.js'
-import { normalizeMemoryName, normalizeText } from './text.js'
+import { isCommentLine, normalizeMemoryName, normalizeText } from './text.js'
 import type {
   GameArtifact,
   GameEntitySpec,
@@ -8,8 +8,7 @@ import type {
   WebElementSpec,
 } from './types.js'
 
-// tabla de colores en español pq me daba palo escribir hex cada vez q hacia un jueguito
-// añadir mas colores si hace falta (beige, marron, etc)
+// nombres de colores en español para no estar copiando hex a mano en cada juego.
 const COLOR_MAP: Readonly<Record<string, string>> = {
   rojo: '#ef4444',
   roja: '#ef4444',
@@ -64,12 +63,73 @@ function unquote(value: string): string {
     .replace(/^(?:"|“|”|'|")|(?:"|“|”|'|")$/g, '')
     .trim()
 }
+function maskQuotedForSearch(value: string): string {
+  const chars = value.split('')
+  let closing = ''
+  let escaped = false
+  for (let index = 0; index < value.length; index++) {
+    const character = value[index]
+    if (closing) {
+      chars[index] = ' '
+      if (escaped) escaped = false
+      else if (character === '\\') escaped = true
+      else if (character === closing) closing = ''
+    } else if (character === '"' || character === "'") {
+      closing = character
+      chars[index] = ' '
+    } else if (character === '“') {
+      closing = '”'
+      chars[index] = ' '
+    } else if (character === '”') {
+      chars[index] = ' '
+    }
+  }
+  return chars.join('')
+}
+function splitGameRuleActions(value: string): string[] {
+  const masked = maskQuotedForSearch(value)
+  const separators = /\s+y\s+(?=(?:suma|gana|da|añade|anade|resta|quita|pierde|diga|di|muestra|muestre)\b)/gi
+  const actions: string[] = []
+  let start = 0
+  for (const match of masked.matchAll(separators)) {
+    const index = match.index ?? 0
+    actions.push(value.slice(start, index).trim())
+    start = index + match[0].length
+  }
+  actions.push(value.slice(start).trim())
+  return actions.filter(Boolean)
+}
 function splitQuotedOrNaturalList(value: string): string[] {
-  let withComma = value.replace(/\s+(?:y|e)\s+([^,]+)$/i, ', $1')
-  return withComma
-    .split(',')
-    .map((item) => unquote(item))
-    .filter(Boolean)
+  // guardamos las posiciones originales; las comas y conjunciones entre comillas
+  // siguen siendo texto y no separadores.
+  const parts: string[] = []
+  let start = 0
+  let closing = ''
+  let escaped = false
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i]
+    if (closing) {
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === closing) closing = ''
+      continue
+    }
+    if (ch === '"' || ch === "'" || ch === '“') { closing = ch === '“' ? '”' : ch; continue }
+    if (ch === ',') {
+      parts.push(value.slice(start, i))
+      start = i + 1
+      continue
+    }
+    const conjunction = value.slice(i).match(/^\s+(?:y|e)\s+/i)
+    if (conjunction) {
+      parts.push(value.slice(start, i))
+      i += conjunction[0].length - 1
+      start = i + 1
+    }
+  }
+  if (closing) throw new IsmaError('La lista contiene una comilla sin cerrar.')
+  parts.push(value.slice(start))
+  return parts.map(unquote).filter(Boolean)
 }
 
 export function parseWebHeader(
@@ -78,7 +138,7 @@ export function parseWebHeader(
 ): { title: string; theme: 'claro' | 'oscuro'; accent: string } | null {
   const trimmed = source.trim().replace(/:$/, '')
   const match = trimmed.match(
-    /^(?:crea|haz|diseña|construye|abre)\s+(?:una\s+)?(?:p[aá]gina\s+web|web|sitio(?:\s+web)?)(?:\s+(?:llamad[ao]|titulad[ao]|con\s+t[ií]tulo)\s+(.+?))?(?:\s+con\s+(?:tema|estilo)\s+(claro|oscuro))?(?:\s+(?:y\s+)?(?:color|acento)\s+([^\s,]+))?$/i,
+    /^(?:crea|haz|diseña|construye|abre)\s+(?:una\s+)?(?:p[aá]gina\s+web|web|sitio(?:\s+web)?)(?:\s+(?:llamad[ao]|titulad[ao]|con\s+t[ií]tulo)\s+("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|“[^”]*”|.+?))?(?:\s+con\s+(?:tema|estilo)\s+(claro|oscuro))?(?:\s+(?:y\s+)?(?:color|acento)\s+([^\s,]+))?$/i,
   )
   if (!match) return null
   let rawTitle = match[1] ? unquote(match[1]) : 'Mi página en IsmaCode'
@@ -86,7 +146,8 @@ export function parseWebHeader(
     match[2] && normalizeText(match[2]) === 'oscuro' ? 'oscuro' : 'claro'
   let accent = resolveSpanishColor(match[3], '#e11d48')
 
-  const inlineTheme = rawTitle.match(
+  const titleWasQuoted = !!match[1] && /^(?:"[\s\S]*"|'[\s\S]*'|“[\s\S]*”)$/.test(match[1].trim())
+  const inlineTheme = titleWasQuoted ? null : rawTitle.match(
     /^(.+?)\s+con\s+(?:tema|estilo)\s+(claro|oscuro)(?:\s+(?:y\s+)?(?:color|acento)\s+([^\s,]+))?$/i,
   )
   if (inlineTheme) {
@@ -104,7 +165,11 @@ export function parseWebElementLine(
   source: string,
   line: number,
 ): WebElementSpec | null {
-  const trimmed = source.trim()
+  const original = source.trim()
+  const explicitPageTarget = original.match(
+    /^(?:añade|agrega|pon|muestra|incluye|coloca|crea)\s+a\s+la\s+p[aá]gina\s+web\s+(.+)$/i,
+  )
+  const trimmed = explicitPageTarget ? `Pon ${explicitPageTarget[1]}` : original
 
   const useCompMatch = trimmed.match(
     /^(?:usa|inserta|incluye|pon)\s+(?:el\s+)?componente\s+([^\s]+)(?:\s+con\s+(.+))?$/i,
@@ -328,6 +393,37 @@ export function parseGameHeader(
   return { title: title || 'Mi juego en IsmaCode', width, height, background }
 }
 
+const PLAYER_CLAUSE_STARTS = new Set([
+  'en', 'con', 'color', 'forma', 'velocidad', 'tamano', 'tamaño',
+])
+const ENTITY_CLAUSE_STARTS = new Set([
+  'al', 'azar', 'que', 'con', 'de', 'en', 'color', 'forma', 'velocidad',
+  'tamano', 'tamaño', 'cantidad', 'persigue', 'persiguen', 'persiga', 'persigan',
+  'sigue', 'sigan', 'rebota', 'rebotan', 'aparece', 'aparecen', 'aparezca',
+  'aparezcan', 'aleatorio',
+])
+
+function parseGameName(
+  source: string,
+  clauseStarts: ReadonlySet<string>,
+): string | undefined {
+  let remainder = source.trimStart()
+  let explicitName = false
+  const label = remainder.match(/^llamad[oa]s?\s+/i)
+  if (label) {
+    explicitName = true
+    remainder = remainder.slice(label[0].length)
+  }
+
+  const quoted = remainder.match(/^(?:"([^"]+)"|'([^']+)'|“([^”]+)”)(?:\s+|$)/)
+  if (quoted) return quoted[1] ?? quoted[2] ?? quoted[3]
+
+  const token = remainder.match(/^([^\s,]+)/)?.[1]
+  if (!token || (!explicitName && clauseStarts.has(normalizeText(token))))
+    return undefined
+  return token
+}
+
 export function parseGameBlock(
   header: {
     title: string
@@ -363,27 +459,18 @@ export function parseGameBlock(
   for (const entry of bodyLines) {
     const line = entry.source.trim()
     let normalized = normalizeText(line)
-    if (
-      !normalized ||
-      line.startsWith('#') ||
-      normalized.startsWith('nota:') ||
-      normalized.startsWith('comentario:')
-    ) {
+    if (!normalized || isCommentLine(line)) {
       continue
     }
 
-    if (/^(?:pon|coloca|crea|añade)\s+(?:al\s+)?jugador\b/i.test(line)) {
-      const nameMatch = line.match(
-        /jugador\s+(?:"([^"]+)"|'([^']+)'|"([^"]+)"|([^\s,]+))/i,
-      )
-      if (nameMatch) {
-        const candidate =
-          nameMatch[1] ?? nameMatch[2] ?? nameMatch[3] ?? nameMatch[4]
-        if (candidate && !['en', 'con'].includes(normalizeText(candidate))) {
-          game.player.name = candidate
-        }
-      }
-      const posMatch = line.match(/\ben\s+(\d+)\s*,\s*(\d+)/i)
+    const playerMatch = line.match(
+      /^(?:pon|coloca|crea|añade)\s+(?:(?:al|un)\s+)?jugador\b(.*)$/i,
+    )
+    if (playerMatch) {
+      const playerName = parseGameName(playerMatch[1], PLAYER_CLAUSE_STARTS)
+      if (playerName) game.player.name = playerName
+      const searchableLine = maskQuotedForSearch(line)
+      const posMatch = searchableLine.match(/\ben\s+(\d+)\s*,\s*(\d+)/i)
       if (posMatch) {
         game.player.x = Math.min(
           game.width - 20,
@@ -394,29 +481,29 @@ export function parseGameBlock(
           Math.max(20, Number(posMatch[2])),
         )
       }
-      let shapeMatch = line.match(/forma\s+([^\s,]+)/i)
+      let shapeMatch = searchableLine.match(/forma\s+([^\s,]+)/i)
       if (shapeMatch)
         game.player.shape = parseShape(shapeMatch[1], game.player.shape)
-      const colorMatch = line.match(/color\s+([^\s,]+)/i)
+      const colorMatch = searchableLine.match(/color\s+([^\s,]+)/i)
       if (colorMatch)
         game.player.color = resolveSpanishColor(
           colorMatch[1],
           game.player.color,
         )
-      const speedMatch = line.match(/velocidad\s+(\d+(?:[.,]\d+)?)/i)
+      const speedMatch = searchableLine.match(/velocidad\s+(\d+(?:[.,]\d+)?)/i)
       if (speedMatch)
         game.player.speed = Math.min(
           18,
           Math.max(1, Number(speedMatch[1].replace(',', '.'))),
         )
-      let sizeMatch = line.match(/tama[ñn]o\s+(\d+)/i)
+      let sizeMatch = searchableLine.match(/tama[ñn]o\s+(\d+)/i)
       if (sizeMatch)
         game.player.size = Math.min(48, Math.max(10, Number(sizeMatch[1])))
       continue
     }
 
     const entityMatch = line.match(
-      /^(?:pon|coloca|crea|añade|agrega)\s+(?:(\d+)\s+)?(?:un\s+|una\s+|unos\s+|unas\s+)?(objetivos?|premios?|monedas?|estrellas?|obst[aá]culos?|enemigos?|peligros?)\s+(?:"([^"]+)"|'([^']+)'|"([^"]+)"|([^\s,]+))?(.*)$/i,
+      /^(?:pon|coloca|crea|añade|agrega)\s+(?:(\d+)\s+)?(?:un\s+|una\s+|unos\s+|unas\s+)?(objetivos?|premios?|monedas?|estrellas?|obst[aá]culos?|enemigos?|peligros?)\b(.*)$/i,
     )
     if (entityMatch) {
       const count = entityMatch[1]
@@ -427,29 +514,23 @@ export function parseGameBlock(
         kindWord.startsWith('obstaculo') ||
         kindWord.startsWith('enemigo') ||
         kindWord.startsWith('peligro')
-      const rawName =
-        entityMatch[3] ?? entityMatch[4] ?? entityMatch[5] ?? entityMatch[6]
-      const name =
-        rawName && !['que', 'con', 'de', 'en'].includes(normalizeText(rawName))
-          ? rawName
-          : isObstacle
-            ? 'Meteorito'
-            : 'Estrella'
-      const tail = line
-      const normTail = normalizeText(tail)
+      const rawName = parseGameName(entityMatch[3], ENTITY_CLAUSE_STARTS)
+      const name = rawName ?? (isObstacle ? 'Meteorito' : 'Estrella')
+      const searchableTail = maskQuotedForSearch(line)
+      const normTail = normalizeText(searchableTail)
 
       let behavior: GameEntitySpec['behavior'] = 'fall'
       if (/aparezc[ae]n?\s+al\s+azar|al\s+azar|aleatorio/.test(normTail))
         behavior = 'random'
       else if (/rebot[ae]n?/.test(normTail)) behavior = 'bounce'
-      else if (/persig[ae]n?\s+al\s+jugador|siga\s+al\s+jugador/.test(normTail))
+      else if (/(?:persigu(?:e|en)|persiga(?:n)?|siga(?:n)?)\s+al\s+jugador/.test(normTail))
         behavior = 'chase'
 
-      const shapeMatch = tail.match(/forma\s+([^\s,]+)/i)
-      const colorMatch = tail.match(/color\s+([^\s,]+)/i)
-      let speedMatch = tail.match(/velocidad\s+(\d+(?:[.,]\d+)?)/i)
-      let sizeMatch = tail.match(/tama[ñn]o\s+(\d+)/i)
-      const countMatch = tail.match(/cantidad\s+(\d+)/i)
+      const shapeMatch = searchableTail.match(/forma\s+([^\s,]+)/i)
+      const colorMatch = searchableTail.match(/color\s+([^\s,]+)/i)
+      let speedMatch = searchableTail.match(/velocidad\s+(\d+(?:[.,]\d+)?)/i)
+      let sizeMatch = searchableTail.match(/tama[ñn]o\s+(\d+)/i)
+      const countMatch = searchableTail.match(/cantidad\s+(\d+)/i)
 
       const entity: GameEntitySpec = {
         name,
@@ -490,46 +571,41 @@ export function parseGameBlock(
     }
 
     let ruleMatch = line.match(
-      /^(?:cuando|si)\s+(?:el\s+jugador\s+)?to(?:que|ca)\s+(?:"([^"]+)"|'([^']+)'|"([^"]+)"|([^\s,]+))\s*,?\s*(.+)$/i,
+      /^(?:cuando|si)\s+(?:el\s+jugador\s+)?to(?:que|ca)\s+(?:a\s+)?(?:"([^"]+)"|'([^']+)'|“([^”]+)”|([^\s,]+))\s*,?\s*(.+)$/i,
     )
     if (ruleMatch) {
       const targetName = unquote(
         ruleMatch[1] ?? ruleMatch[2] ?? ruleMatch[3] ?? ruleMatch[4] ?? '',
       )
-      let actionText = ruleMatch[5].trim()
-      const normAction = normalizeText(actionText)
+      const actionTexts = splitGameRuleActions(ruleMatch[5].trim())
+      for (const actionText of actionTexts) {
+        const normAction = normalizeText(actionText)
+        const addScore = normAction.match(/^(?:suma|gana|da|añade)\s+(\d+)\s+puntos?$/)
+        const subScore = normAction.match(/^(?:resta|quita|pierde)\s+(\d+)\s+puntos?$/)
+        const subLife = normAction.match(/^(?:quita|resta|pierde)\s+(\d+)\s+vidas?$/)
+        const addLife = normAction.match(/^(?:suma|gana|da|añade)\s+(\d+)\s+vidas?$/)
+        const sayMsg = actionText.match(/^(?:diga|di|muestra|muestre)\s+(.+)$/i)
 
-      const addScore = normAction.match(
-        /(?:suma|gana|da|añade)\s+(\d+)\s+puntos?/,
-      )
-      const subScore = normAction.match(
-        /(?:resta|quita|pierde)\s+(\d+)\s+puntos?/,
-      )
-      const subLife = normAction.match(
-        /(?:quita|resta|pierde)\s+(\d+)\s+vidas?/,
-      )
-      let addLife = normAction.match(/(?:suma|gana|da|añade)\s+(\d+)\s+vidas?/)
-      let sayMsg = actionText.match(/^(?:diga|di|muestra|muestre)\s+(.+)$/i)
+        let rule: GameRuleSpec | null = null
+        if (addScore)
+          rule = { targetName, effect: 'add-score', amount: Number(addScore[1]) }
+        else if (subScore)
+          rule = { targetName, effect: 'sub-score', amount: Number(subScore[1]) }
+        else if (subLife)
+          rule = { targetName, effect: 'sub-life', amount: Number(subLife[1]) }
+        else if (addLife)
+          rule = { targetName, effect: 'add-life', amount: Number(addLife[1]) }
+        else if (sayMsg)
+          rule = { targetName, effect: 'message', message: unquote(sayMsg[1]) }
 
-      let rule: GameRuleSpec | null = null
-      if (addScore)
-        rule = { targetName, effect: 'add-score', amount: Number(addScore[1]) }
-      else if (subScore)
-        rule = { targetName, effect: 'sub-score', amount: Number(subScore[1]) }
-      else if (subLife)
-        rule = { targetName, effect: 'sub-life', amount: Number(subLife[1]) }
-      else if (addLife)
-        rule = { targetName, effect: 'add-life', amount: Number(addLife[1]) }
-      else if (sayMsg)
-        rule = { targetName, effect: 'message', message: unquote(sayMsg[1]) }
-
-      if (!rule) {
-        throw new IsmaError(`No entiendo qué pasa al tocar '${targetName}'.`, {
-          line: entry.number,
-          hint: 'Prueba con "suma 10 puntos", "quita 1 vida" o "diga "¡Bien!"".',
-        })
+        if (!rule) {
+          throw new IsmaError(`No entiendo qué pasa al tocar '${targetName}'.`, {
+            line: entry.number,
+            hint: 'Prueba con "suma 10 puntos", "quita 1 vida" o "diga ¡Bien!".',
+          })
+        }
+        game.rules.push(rule)
       }
-      game.rules.push(rule)
       continue
     }
 

@@ -16,6 +16,8 @@ export type ComparisonOperator =
   | 'menor-o-igual'
   | 'contiene'
   | 'no-contiene'
+  | 'contiene-exacto'
+  | 'no-contiene-exacto'
   | 'tiene-campo'
   | 'no-tiene-campo'
   | 'empieza-por'
@@ -34,6 +36,7 @@ export type ConditionNode =
       right: Expression
     }
   | { kind: 'truthy'; value: Expression; negated?: boolean }
+  | { kind: 'between'; value: Expression; min: Expression; max: Expression }
   | {
       kind: 'compound'
       operator: 'y' | 'o'
@@ -46,7 +49,7 @@ export type Expression =
   | { kind: 'memory'; name: string }
   | { kind: 'maybe-memory'; name: string; raw: string }
   | { kind: 'list'; items: Expression[] }
-  | { kind: 'object'; fields: Array<{ name: string; value: Expression }> }
+  | { kind: 'object'; fields: Array<{ name: string; value: Expression } | { key: Expression; value: Expression }> }
   | { kind: 'count'; value: Expression; target?: 'list' | 'object' }
   | { kind: 'keys'; source: Expression }
   | {
@@ -201,10 +204,11 @@ export type SchemaFieldSpec = {
   name: string
   type: SchemaFieldType
   constraint?: SchemaFieldConstraint
+  additionalConstraints?: SchemaFieldConstraint[]
 }
 
 export type PipelineStep =
-  | { kind: 'filter'; condition: ConditionNode }
+  | { kind: 'filter'; condition: ConditionNode; alias?: string }
   | { kind: 'sort'; field?: string; direction: 'asc' | 'desc' }
   | { kind: 'take'; count: Expression }
   | { kind: 'skip'; count: Expression }
@@ -238,6 +242,13 @@ export type Instruction =
       kind: 'set-field'
       name: string
       field: string
+      value: Expression
+      line: number
+    }
+  | {
+      kind: 'set-index'
+      name: string
+      position: Expression
       value: Expression
       line: number
     }
@@ -461,6 +472,8 @@ export type TraceEvent =
   | { kind: 'trace-limit'; limit: number }
 
 export type ExecutionResult = {
+  /** motor usado de verdad; sigue siendo opcional para aceptar resultados antiguos. */
+  engineUsed?: 'jit' | 'interpreter'
   output: string[]
   memory: ReadonlyMap<string, IsmaValue>
   artifacts?: IsmaArtifact[]
